@@ -31,6 +31,14 @@ impl Drop for Allocation {
         }
     }
 }
+/// One host-contiguous piece of a guest range. It holds the mapping's own
+/// allocation, when the VM allocated it, so an unmap on another thread cannot
+/// free that memory while the piece is read, written or invalidated.
+struct Segment {
+    pointer: usize,
+    bytes: usize,
+    _allocation: Option<Arc<Allocation>>,
+}
 #[derive(Clone)]
 struct Mapping {
     end: u64,
@@ -320,9 +328,9 @@ impl Machine {
         size: usize,
     ) -> Result<(), String> {
         if tracker.watch_revision() != 0 {
-            for (pointer, n) in self.segments(address, size)? {
+            for piece in &self.segments(address, size)? {
                 // The owner reports completed writes while all vCPUs are parked.
-                unsafe { tracker.note_write(pointer as *const u8, n) };
+                unsafe { tracker.note_write(piece.pointer as *const u8, piece.bytes) };
             }
         }
         Ok(())
@@ -403,7 +411,7 @@ impl Machine {
             .next_back()
             .is_some_and(|(_, m)| m.end > address))
     }
-    fn segments(&self, address: u64, size: usize) -> Result<Vec<(usize, usize)>, String> {
+    fn segments(&self, address: u64, size: usize) -> Result<Vec<Segment>, String> {
         let end = address
             .checked_add(size as u64)
             .ok_or("HVF host access range overflow")?;
@@ -419,7 +427,11 @@ impl Machine {
                     format!("HVF host access at {at:#x} is not RAM; device inspection is refused")
                 })?;
             let n = (end.min(m.end) - at) as usize;
-            pieces.push((m.pointer + (at - base) as usize, n));
+            pieces.push(Segment {
+                pointer: m.pointer + (at - base) as usize,
+                bytes: n,
+                _allocation: m._allocation.clone(),
+            });
             at += n as u64;
         }
         Ok(pieces)
@@ -427,15 +439,15 @@ impl Machine {
     pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), String> {
         let pieces = self.segments(address, bytes.len())?;
         let mut offset = 0;
-        for (pointer, n) in pieces {
+        for piece in &pieces {
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    pointer as *const u8,
+                    piece.pointer as *const u8,
                     bytes.as_mut_ptr().add(offset),
-                    n,
+                    piece.bytes,
                 );
             }
-            offset += n;
+            offset += piece.bytes;
         }
         Ok(())
     }
@@ -462,12 +474,16 @@ impl Machine {
         let pieces = self.segments(address, bytes.len())?;
         self.written(Some((address, bytes.len())))?;
         let mut offset = 0;
-        for (pointer, n) in pieces {
+        for piece in &pieces {
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), pointer as *mut u8, n);
-                ffi::sys_icache_invalidate(pointer as *mut c_void, n);
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(offset),
+                    piece.pointer as *mut u8,
+                    piece.bytes,
+                );
+                ffi::sys_icache_invalidate(piece.pointer as *mut c_void, piece.bytes);
             }
-            offset += n;
+            offset += piece.bytes;
         }
         Ok(())
     }
@@ -594,9 +610,9 @@ impl Machine {
             Some((start, end)) => {
                 let size = usize::try_from(end.checked_sub(start).ok_or("inverted code range")?)
                     .map_err(|_| "code range too large")?;
-                for (pointer, n) in self.segments(start, size)? {
+                for piece in &self.segments(start, size)? {
                     unsafe {
-                        ffi::sys_icache_invalidate(pointer as *mut c_void, n);
+                        ffi::sys_icache_invalidate(piece.pointer as *mut c_void, piece.bytes);
                     }
                 }
             }
