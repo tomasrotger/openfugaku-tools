@@ -249,6 +249,55 @@ fn lens_shading_grows_with_the_distance_from_the_programmed_center() {
     assert_eq!(seen, [1051, 1129, 1380]);
 }
 
+/// The scales the X100 2.11 firmware loads, with red up and blue down away from
+/// the center, as in a real X100's map.
+#[test]
+fn the_color_map_is_centered_and_interpolated() {
+    let develop = |column: u32, enable: u32| {
+        let (mut d, mut h) = (engine("raw"), TestHost::new());
+        let page = fujimod_emulator_imaging::exr2_isp::parameters::ParameterHandle::default();
+        d.attach_white_balance(page.clone());
+        for (offset, value) in [
+            (0, enable),
+            (0x24, column << 16 | 3),
+            (0x28, 0x01da_02cc),
+            (0x2c, 0x0101_0098),
+        ] {
+            page.lock().unwrap().words[offset / 4] = value;
+        }
+        for entry in 0..256 {
+            let inner = (6..10).contains(&(entry % 16));
+            let (red, blue) = if inner { (256, 256) } else { (268, 252) };
+            let words = &mut page.lock().unwrap().words;
+            words[(0x800 + entry * 8) / 4] = red << 16 | 256;
+            words[(0x804 + entry * 8) / 4] = blue << 16 | 256;
+        }
+        field(&mut h, 0x1000, 16, 8, [2560; 3]);
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x3c, 0x1000),
+                (0x48, 0x2000),
+                (0x30, 16),
+                (0x38, 8 << 16),
+                (0x20, 8 << 16 | 4),
+                (0x2c, 4 << 16 | 2),
+                (4, 1),
+            ],
+        );
+        let lines = unpack(&h.ram[0x2000..0x2018]);
+        [lines[0], lines[1], lines[9]]
+    };
+    assert_eq!(develop(4, 0x1002_0000), [2560, 2560, 2560]);
+    assert_eq!(develop(4 + 2000, 0x1000_0000), [2560, 2560, 2560]);
+    // 1.5 entries out is the last neutral one, 2.5 the first other one.
+    let entry = |halves: u32| (halves << 17) / 474;
+    assert_eq!(develop(4 + entry(3), 0x1002_0000), [2560, 2560, 2560]);
+    assert_eq!(develop(4 + entry(4), 0x1002_0000), [2620, 2560, 2540]);
+    assert_eq!(develop(4 + entry(6), 0x1002_0000), [2680, 2560, 2520]);
+}
+
 /// The gain and tone curve the X100 2.11 firmware loads at its defaults.
 const TONE: [(u64, u32); 27] = [
     (0x100, 1),

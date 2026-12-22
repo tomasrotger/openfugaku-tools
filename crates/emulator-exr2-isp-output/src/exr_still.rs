@@ -17,7 +17,8 @@
 //!   +0x00 bit 24 enables it, +0x48 has red and green and +0x4c blue and green,
 //!   high half first, 256 for one. Bit 0 enables the black levels before it: one
 //!   half of +0x04 and +0x08 a Bayer site, low half first, in 14 bits. Bit 16
-//!   enables the lens shading correction between them, see [`Shading`]. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
+//!   enables the lens shading correction between them and bit 17 its color map,
+//!   see [`Shading`]. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
 //!   of signed 13-bit terms with 1024 for one.
 //! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
 //!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
@@ -110,6 +111,50 @@ struct Shading {
     first: [i64; 3],
     second: [i64; 3],
     constant: [i64; 3],
+    map: Option<ColorMap>,
+}
+
+/// The unit's own 16 x 16 gains at +0x800, two words an entry: green and red,
+/// then green and blue, low half first, 256 for one. +0x28 scales the distance
+/// from the center, across in the high half; 2^18 is one entry, and the center
+/// lies in the middle of the map. The firmware fills the inner 8 x 8 entries and
+/// a border around them. With a real X100's map, taken
+/// from its RAF, the mean difference from that file's JPEG is 0.5 of 255.
+/// That red is the first color is inferred.
+struct ColorMap {
+    scale: [i64; 2],
+    gains: Vec<[i64; 3]>,
+}
+
+impl ColorMap {
+    fn new(word: impl Fn(usize) -> u32) -> Self {
+        let scale = word(0x28);
+        Self {
+            scale: [scale >> 16, scale].map(|v| i64::from(v & 0x7ff)),
+            gains: (0..256)
+                .map(|i| {
+                    let [a, b] = [0x800, 0x804].map(|base| word(base + i * 8));
+                    let green = ((a & 0x3ff) + (b & 0x3ff) + 1) / 2;
+                    [a >> 16 & 0x3ff, green, b >> 16 & 0x3ff].map(i64::from)
+                })
+                .collect(),
+        }
+    }
+
+    /// Interpolated gains at a distance from the center, 256 for one.
+    fn gains(&self, distance: [i64; 2]) -> [i64; 3] {
+        let [(x, right), (y, down)] = std::array::from_fn(|axis| {
+            let at = (distance[axis] * self.scale[axis] + (15 << 17)).clamp(0, (15 << 18) - 1);
+            ((at >> 18) as usize, at >> 8 & 0x3ff)
+        });
+        std::array::from_fn(|c| {
+            let row = |y: usize| {
+                let line = &self.gains[y * 16 + x..];
+                line[0][c] * (1024 - right) + line[1][c] * right
+            };
+            (row(y) * (1024 - down) + row(y + 1) * down + (1 << 19)) >> 20
+        })
+    }
 }
 
 impl Shading {
@@ -125,6 +170,7 @@ impl Shading {
             first: color(0x30, 16),
             second: color(0x30, 0),
             constant: color(0x3c, 0),
+            map: Some(ColorMap::new(&word)),
         }
     }
 
@@ -134,8 +180,13 @@ impl Shading {
         let dy = (y as i64 - self.center[1]) << self.doublings[1];
         let t = ((dx * dx + dy * dy) * self.scale).min((1 << 32) - 1);
         let square = (t >> 15) * (t >> 15);
+        let map = self
+            .map
+            .as_ref()
+            .map_or([256; 3], |map| map.gains([dx, dy]));
         std::array::from_fn(|c| {
-            (self.constant[c] + ((self.first[c] * t + self.second[c] * square) >> 28)) as i32
+            let radial = self.constant[c] + ((self.first[c] * t + self.second[c] * square) >> 28);
+            ((radial * map[c]) >> 8) as i32
         })
     }
 }
@@ -191,15 +242,18 @@ impl ExrStillEngine {
             return Ok(None);
         };
         let page = page.lock().map_err(|_| "white balance page poisoned")?;
-        if page.words[0] & 1 << 17 != 0
-            && page.words[0x800 / 4..0x1000 / 4]
-                .iter()
-                .flat_map(|word| [word & 0xffff, word >> 16])
-                .any(|gain| gain != 0 && gain != 0x100)
-        {
-            return Err("EXR still engine has a color gain map, which is not modeled".into());
-        }
-        Ok((page.words[0] & 1 << 16 != 0).then(|| Shading::new(|offset| page.words[offset / 4])))
+        let enable = page.words[0];
+        Ok((enable & 3 << 16 != 0).then(|| {
+            let mut shading = Shading::new(|offset| page.words[offset / 4]);
+            if enable & 1 << 16 == 0 {
+                (shading.first, shading.second) = ([0; 3], [0; 3]);
+                shading.constant = [2048; 3];
+            }
+            if enable & 1 << 17 == 0 {
+                shading.map = None;
+            }
+            shading
+        }))
     }
 
     /// Red, green and blue gains, 256 for one.
