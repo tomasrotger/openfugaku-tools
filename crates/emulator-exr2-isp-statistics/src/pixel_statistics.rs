@@ -146,6 +146,13 @@ pub(super) fn windows(grid: [usize; 2], r: &[u32]) -> Vec<[usize; 4]> {
     windows.dedup();
     windows
 }
+/// Sums of the four Bayer sites in the dark window at +0x400 and +0x404. The
+/// window lies beside the lit area, so it has the sensor's black level only.
+pub(super) fn dark_sums(level: u16, r: &[u32]) -> Vec<u8> {
+    let [_, _, width, height] = rectangle(r[0x400 / 4], r[0x404 / 4]);
+    let sum = (width * height / 4) as u64 * u64::from(level);
+    (sum.min(u32::MAX.into()) as u32).to_le_bytes().repeat(4)
+}
 pub fn color_spans(
     frame: &ExposedFrame,
     grid: [usize; 2],
@@ -371,6 +378,21 @@ mod tests {
     use fujimod_emulator_imaging::exposure::Exposure;
     use fujimod_emulator_imaging::scene::{Frame, FramePixels, SensorFrames};
     use std::sync::{Arc, Mutex};
+    /// The windows the X100 2.11 firmware sets for a still and for live view.
+    /// It divides each sum by a quarter of the window's area.
+    #[test]
+    fn dark_sums_average_to_the_black_level() {
+        for (x, y, area) in [
+            (0x0870_0009, 0x004e_0b2d, 10 * 2862),
+            (0x05a4_0013, 0x001c_03b7, 20 * 952),
+        ] {
+            let mut r = vec![0; 1024];
+            (r[0x100], r[0x101]) = (x, y);
+            let sums = dark_sums(0x400, &r);
+            assert_eq!(sums, (area / 4 * 0x400u32).to_le_bytes().repeat(4));
+            assert_eq!(dark_sums(0, &r), [0; 16]);
+        }
+    }
     #[test]
     fn color_grid_keeps_horizontal_and_vertical_gaps_on_their_register_axes() {
         let pixels = (0..12)

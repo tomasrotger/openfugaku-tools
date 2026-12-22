@@ -34,6 +34,10 @@ pub struct Options {
     /// interpreted, so contrast and metering arithmetic (which read the parameter bank) are refused.
     #[serde(default)]
     pub mode_layout: ModeLayout,
+    /// 14-bit level of the sensor's dark columns, measured beside a computed
+    /// color bank. The lit samples do not include it.
+    #[serde(default)]
+    pub dark_level: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

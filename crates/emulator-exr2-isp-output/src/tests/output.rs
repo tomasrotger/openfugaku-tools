@@ -1296,6 +1296,7 @@ fn producer_with_metering(
             parameter_base: 0xfff28000,
             irq: 0x2e,
             mode_layout: Default::default(),
+            dark_level: 0,
         },
         producer::Wiring {
             grid: None,

@@ -70,6 +70,7 @@ fn producer_with_metering(
             parameter_base: 0xfff28000,
             irq: 0x2e,
             mode_layout: Default::default(),
+            dark_level: 0,
         },
         producer::Wiring {
             grid: None,
@@ -155,6 +156,7 @@ fn producer_with_raster_banks() -> (
             parameter_base: 0xfff28000,
             irq: 0x2e,
             mode_layout: Default::default(),
+            dark_level: 0,
         },
         producer::Wiring {
             grid: None,
@@ -443,6 +445,7 @@ fn external_statistics_preserve_a_span_overlapping_the_histogram_destination() {
             parameter_base: 0xfff28000,
             irq: 0x2e,
             mode_layout: Default::default(),
+            dark_level: 0,
         },
         producer::Wiring {
             grid: None,
@@ -874,6 +877,7 @@ fn producer_windows_and_completion_line_are_options() {
             parameter_base: 0xfff34000,
             irq: 0x27,
             mode_layout: fujimod_emulator_imaging::exr2_isp::options::producer::ModeLayout::ExrPro,
+            dark_level: 0,
         },
         producer::Wiring {
             grid: None,
@@ -961,6 +965,7 @@ fn exr_pro_layout_refuses_parameter_bank_arithmetic() {
         parameter_base: 0xfff34000,
         irq: 0x27,
         mode_layout: fujimod_emulator_imaging::exr2_isp::options::producer::ModeLayout::ExrPro,
+        dark_level: 0,
     };
     let wiring = producer::Wiring {
         grid: None,

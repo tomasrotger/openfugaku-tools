@@ -512,6 +512,13 @@ impl Block18000 {
                     grid,
                     self.registers.as_slice(),
                 )?);
+                if let Some(dark) = spans.iter_mut().find(|s| s.destination == 6) {
+                    dark.bytes = crate::pixel_statistics::dark_sums(
+                        self.options.dark_level,
+                        self.registers.as_slice(),
+                    )
+                    .into();
+                }
                 radiometric_spans = Some(spans);
             }
         }
