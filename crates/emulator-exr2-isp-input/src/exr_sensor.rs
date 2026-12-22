@@ -14,10 +14,21 @@
 //! c each, gain = full / (full - c); the published gain is their mean.
 //! A still readout (`still`) starts when +0x04 bit 0 is set with +0x4a0 bit 28.
 //! It writes packed 12-bit Bayer samples to +0x4a4 with +0x4ac bytes a line and
-//! interrupts after a declared time. Its size is an option: the window
-//! registers are not identified. Declared, not measured: registers apply to the frame after the one in
-//! which they are written, the interrupts' places in the frame, and the frame
-//! length until the firmware sets one. Other sensor registers are stored.
+//! interrupts after a declared time.
+//!
+//! The leaf shutter ends a still's exposure. Comparator 0 fires at the line in
+//! +0xa4 bits 13:0 once +0xa0 bit 16 has armed it, and the shutter is closed a
+//! declared delay later. The exposure began at the shutter register's line in
+//! the first frame after that register was written; later frames do not reset
+//! the sensor. The frame that ends after the closing carries that exposure.
+//! Clearing +0x58 bit 0 stops the frames and setting it starts one without an
+//! edge or interrupts: the firmware arms the comparator at the next frame's
+//! interrupt, and its programmed lines add up to the requested time only then.
+//!
+//! The still's size is an option: the window registers are not identified.
+//! Declared, not measured: registers apply to the frame after the one in which
+//! they are written, the interrupts' places in the frame, and the frame length
+//! until the firmware sets one. Other sensor registers are stored.
 use fujimod_emulator_devices::bus::InterruptLine;
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::exr::register_stub::{self, RegisterStub};
@@ -63,6 +74,8 @@ pub struct Still {
     pub cfa: [u8; 4],
     pub completion_ticks: u64,
     pub line: InterruptLine,
+    /// From the comparator to a closed leaf shutter.
+    pub closing_delay_seconds: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +120,23 @@ struct State {
     still: [u32; 3],
     #[serde(default)]
     still_due: Option<u64>,
+    #[serde(default)]
+    leaf: Leaf,
+}
+
+/// The leaf shutter's part of a still exposure, in ticks.
+#[derive(Default, Serialize, Deserialize)]
+struct Leaf {
+    /// Frames stopped by +0x58.
+    stopped: bool,
+    frame_start: u64,
+    /// +0xa0 and +0xa4.
+    comparator: [u32; 2],
+    /// The shutter register changed since the last frame began.
+    shutter_written: bool,
+    opens: Option<u64>,
+    closes: Option<u64>,
+    exposure: Option<Exposure>,
 }
 
 pub struct ExrSensorControl {
@@ -132,6 +162,7 @@ impl ExrSensorControl {
                 || s.width & 1 != 0
                 || s.height == 0
                 || s.completion_ticks == 0
+                || !(0. ..1.).contains(&s.closing_delay_seconds)
                 || s.cfa.iter().any(|&c| c > 2)
         }) || options.still.is_some() != wiring.images.is_some()
         {
@@ -171,6 +202,46 @@ impl ExrSensorControl {
             })
     }
 
+    fn line_ticks(&self, lines: u64) -> u64 {
+        let line = self.timing().map_or(0, |(line, _)| line);
+        lines * line * self.options.ticks_per_second / self.options.pixel_clock_hz
+    }
+
+    /// Begin a frame's exposure if the shutter register was written for it.
+    fn begin_frame(&mut self, tick: u64) {
+        self.state.leaf.frame_start = tick;
+        if std::mem::take(&mut self.state.leaf.shutter_written) {
+            let line = u64::from(self.sensor_pair(self.options.sensor.shutter));
+            self.state.leaf.opens = Some(tick + self.line_ticks(line));
+        }
+    }
+
+    fn arm_leaf(&mut self, now: u64, still: Still) {
+        let line = u64::from(self.state.leaf.comparator[1] & 0x3fff);
+        let mut fires = self.state.leaf.frame_start + self.line_ticks(line);
+        if fires < now {
+            fires = self.state.next_frame.unwrap_or(now) + self.line_ticks(line);
+        }
+        let delay = still.closing_delay_seconds * self.options.ticks_per_second as f64;
+        self.state.leaf.closes = Some(fires + libm::rint(delay) as u64);
+    }
+
+    fn close_leaf(&mut self) {
+        let Some(closes) = self.state.leaf.closes.take() else {
+            return;
+        };
+        self.state.leaf.exposure = self
+            .state
+            .leaf
+            .opens
+            .take()
+            .filter(|&opens| opens < closes)
+            .map(|opens| Exposure {
+                seconds: (closes - opens) as f64 / self.options.ticks_per_second as f64,
+                analog_gain: self.exposure().analog_gain,
+            });
+    }
+
     /// The exposure the registers select, zero until the shutter is set.
     fn exposure(&self) -> Exposure {
         let sensor = &self.options.sensor;
@@ -205,6 +276,8 @@ impl ExrSensorControl {
             ));
         }
         self.state.sensor.insert(register, value);
+        let shutter = self.options.sensor.shutter;
+        self.state.leaf.shutter_written |= register == shutter || register == shutter + 1;
         self.state.records += 1;
         Ok(())
     }
@@ -258,7 +331,9 @@ impl ExrSensorControl {
 
     fn start_frame(&mut self, tick: u64) -> Result<(), String> {
         let selected = self.exposure();
-        let taken = std::mem::replace(&mut self.state.exposing, selected);
+        let live = std::mem::replace(&mut self.state.exposing, selected);
+        let taken = self.state.leaf.exposure.take().unwrap_or(live);
+        self.begin_frame(tick);
         *self
             .wiring
             .exposure
@@ -298,6 +373,12 @@ impl ExrSensorControl {
                 InterruptLine::Shared(line) => cx.set_irq(line, true),
             }
         }
+        if self.state.leaf.closes.is_some_and(|closes| closes <= now) {
+            self.close_leaf();
+        }
+        if self.state.leaf.stopped {
+            return self.raise_sync(cx, now);
+        }
         let due = *self
             .state
             .next_frame
@@ -305,6 +386,10 @@ impl ExrSensorControl {
         if now >= due {
             self.start_frame(due)?;
         }
+        self.raise_sync(cx, now)
+    }
+
+    fn raise_sync(&mut self, cx: &mut Cx<'_>, now: u64) -> Result<(), String> {
         let sync = &self.options.sync;
         let mut raised = Ok(());
         self.state.interrupts.retain(|&(tick, i)| {
@@ -387,6 +472,25 @@ impl Device for ExrSensorControl {
             0x4a0 if size == 4 => self.state.still[0] = word,
             0x4a4 if size == 4 => self.state.still[1] = word,
             0x4ac if size == 4 => self.state.still[2] = word,
+            0x58 if size == 4 && self.options.still.is_some() => {
+                let stopped = word & 1 == 0;
+                if self.state.leaf.stopped && !stopped {
+                    self.state.exposing = self.exposure();
+                    self.begin_frame(cx.now());
+                    self.state.next_frame = Some(cx.now() + self.frame_ticks());
+                }
+                self.state.leaf.stopped = stopped;
+            }
+            0xa0 if size == 4 => {
+                let armed = word & !self.state.leaf.comparator[0] & 1 << 16 != 0;
+                self.state.leaf.comparator[0] = word;
+                if let Some(still) = self.options.still.filter(|_| armed) {
+                    self.arm_leaf(cx.now(), still);
+                } else if word & 1 << 16 == 0 {
+                    self.state.leaf.closes = None;
+                }
+            }
+            0xa4 if size == 4 => self.state.leaf.comparator[1] = word,
             0x70 if size == 4 => self.state.line = word,
             0x74 if size == 4 => self.state.frame = word,
             0x7c if size == 4 && word & 1 != 0 => {
@@ -407,14 +511,15 @@ impl Device for ExrSensorControl {
 
     fn next_deadline(&self, now: u64) -> Option<u64> {
         // Due at once until the first frame is scheduled, so its deadline is fixed.
-        let frame = self.state.next_frame.unwrap_or(now);
+        let frame = (!self.state.leaf.stopped).then(|| self.state.next_frame.unwrap_or(now));
         self.state
             .interrupts
             .iter()
             .map(|&(tick, _)| tick)
             .chain(self.registers.next_deadline(now))
             .chain(self.state.still_due)
-            .chain([frame])
+            .chain(self.state.leaf.closes)
+            .chain(frame)
             .min()
     }
 

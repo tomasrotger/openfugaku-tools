@@ -218,7 +218,7 @@ fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
         "pixel_clock_hz": 54_000_000, "ticks_per_second": 24_000_000, "idle_frame_ticks": 800_000,
         "sync": [],
         "sensor": {"address": 2, "shutter": 8, "gains": [0x1d, 0x1f, 0x21, 0x23], "gain_full": 4095},
-        "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "completion_ticks": 500,
+        "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "completion_ticks": 500, "closing_delay_seconds": 0.002,
                   "line": {"Core": {"core": 0, "line": 32}}},
     }))
     .unwrap();
@@ -260,5 +260,84 @@ fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
         (2, 6, false),
     ] {
         assert_eq!(sample(x, y) > 1000, lit, "{x},{y} = {}", sample(x, y));
+    }
+}
+
+/// The lines the X100 2.11 firmware programs for four requested times: frame
+/// lines, shutter line, frames between the two and comparator line.
+#[test]
+fn the_leaf_shutter_closes_the_requested_exposure() {
+    const LINE: f64 = 2254. / 54e6;
+    for (seconds, frame, shutter, extra, close) in [
+        (0.087778, 598, 558, 4, 220),
+        (0.021944, 598, 341, 1, 220),
+        (0.005602, 464, 1, 0, 87),
+        (0.001420, 424, 61, 0, 46),
+    ] {
+        let exposure = ExposureHandle::default();
+        let options: Options = serde_json::from_value(json!({
+            "registers": {"base": BASE, "size": 0x1000, "rules": [{"offset": 0x7c, "clear": 1}]},
+            "pixel_clock_hz": 54_000_000, "ticks_per_second": 24_000_000,
+            "idle_frame_ticks": 800_000,
+            "sync": [{"line": {"Core": {"core": 0, "line": 35}}, "per_mille": 0}],
+            "sensor": {"address": 2, "shutter": 8, "gains": [0x1d, 0x1f, 0x21, 0x23],
+                       "gain_full": 4095},
+            "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "completion_ticks": 500,
+                      "line": {"Core": {"core": 0, "line": 32}},
+                      "closing_delay_seconds": 0.00203},
+        }))
+        .unwrap();
+        let mut d = ExrSensorControl::new(
+            options,
+            Wiring {
+                exposure: exposure.clone(),
+                edges: Default::default(),
+                images: Some(
+                    fujimod_emulator_imaging::scene::ImageFrames::new(
+                        fujimod_emulator_imaging::analysis::ImageLayout {
+                            width: 12,
+                            height: 8,
+                            stride: 24,
+                        },
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+        .unwrap();
+        let mut h = TestHost::new();
+        advance(&mut d, &mut h, 0);
+        write(&mut d, &mut h, BASE + 0x58, 0);
+        write(&mut d, &mut h, BASE + 0x70, 11 << 16 | 2253);
+        write(&mut d, &mut h, BASE + 0x74, 1 << 16 | (frame - 1));
+        let [low, high] = u16::to_le_bytes(shutter);
+        send(&mut d, &mut h, [2, 8, low]);
+        send(&mut d, &mut h, [2, 9, high]);
+        write(&mut d, &mut h, BASE + 0xa0, 0x4003);
+        write(&mut d, &mut h, BASE + 0xa4, 0x8cc << 16 | close);
+        write(&mut d, &mut h, BASE + 0x58, 1);
+        // Long times arm the comparator at a later frame's interrupt.
+        for _ in 0..extra {
+            assert_eq!(h.irqs, []);
+            let edge = d.next_deadline(h.now).unwrap();
+            advance_from_checkpoint(&mut d, &mut h, edge);
+            assert_eq!(h.irqs, [(0, 35)]);
+            h.irqs.clear();
+        }
+        write(&mut d, &mut h, BASE + 0xa0, 0x14003);
+        while h.irqs.is_empty() {
+            let next = d.next_deadline(h.now).unwrap();
+            advance_from_checkpoint(&mut d, &mut h, next);
+        }
+        let taken = exposure.lock().unwrap().seconds;
+        assert!((taken - seconds).abs() < 1.2 * LINE, "{seconds}: {taken}");
+        // The next frame is an ordinary one again.
+        h.irqs.clear();
+        while h.irqs.is_empty() {
+            let next = d.next_deadline(h.now).unwrap();
+            advance(&mut d, &mut h, next);
+        }
+        let live = exposure.lock().unwrap().seconds;
+        assert!((live - f64::from(frame - u32::from(shutter)) * LINE).abs() < 1e-9);
     }
 }

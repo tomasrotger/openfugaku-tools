@@ -2932,6 +2932,7 @@ dependencies = [
  "fujimod-emulator-imaging",
  "fujimod-emulator-parts-sensor",
  "fujimod-workspace-hack",
+ "libm",
  "serde",
  "serde_json",
 ]
