@@ -123,8 +123,17 @@ fn exr_resizer(builder: Builder<'_>, model: Model) -> Result<Built, String> {
 }
 
 fn exr_still_engine(builder: Builder<'_>, model: Model) -> Result<Built, String> {
-    let Builder { windows, .. } = builder;
-    let Model::ExrStillEngine { options } = model else {
+    let Builder {
+        id,
+        resources,
+        windows,
+        ..
+    } = builder;
+    let Model::ExrStillEngine {
+        options,
+        white_balance,
+    } = model
+    else {
         return Err("constructor called for another model kind".into());
     };
     let options: crate::exr_still::Options = decode(options)?;
@@ -137,9 +146,13 @@ fn exr_still_engine(builder: Builder<'_>, model: Model) -> Result<Built, String>
     {
         return Err("EXR still engine requires its register and parameter pages".into());
     }
-    Ok(Built::Device(Box::new(crate::ExrStillEngine::new(
-        options,
-    )?)))
+    let mut engine = crate::ExrStillEngine::new(options)?;
+    if let Some(name) = white_balance {
+        engine.attach_white_balance(fujimod_emulator_exr2_images::image_wire!(
+            resources, id, name, Parameters
+        ));
+    }
+    Ok(Built::Device(Box::new(engine)))
 }
 
 fn warp(builder: Builder<'_>, model: Model) -> Result<Built, String> {

@@ -13,7 +13,9 @@
 //!
 //! Each engine reads the parameter page its driver loads before a job:
 //!
-//! - `raw`: +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
+//! - `raw`: a page shared with the statistics block holds the white balance:
+//!   +0x00 bit 24 enables it, +0x48 has red and green and +0x4c blue and green,
+//!   high half first, 256 for one. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
 //!   of signed 13-bit terms with 1024 for one.
 //! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
 //!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
@@ -27,13 +29,14 @@
 //! Inferred: the gain curve's segment widths, a neutral color gain in the five
 //! luma bands, and the intermediate forms: finished colors stay on their Bayer
 //! sites, in 12 bits after `raw` and 8 after start bit 3. Missing colors are
-//! nearest-neighbor averages. White balance, lens shading, noise reduction and
+//! nearest-neighbor averages. Lens shading, noise reduction and
 //! the sharpening kernel (+0x504..+0x51c) are not modeled. Data moves when a
 //! job starts; completion and every other start belong to the declared register
 //! stand-in.
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::exr::register_stub::{self, RegisterStub};
 use fujimod_emulator_devices::{Cx, Device};
+use fujimod_emulator_imaging::exr2_isp::parameters::ParameterHandle;
 use fujimod_emulator_imaging::film::bezier;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -67,6 +70,7 @@ pub struct ExrStillEngine {
     words: Vec<u32>,
     parameters: Vec<u32>,
     parameter_base: u64,
+    white_balance: Option<ParameterHandle>,
     jobs: u64,
 }
 
@@ -105,10 +109,31 @@ impl ExrStillEngine {
             base: options.registers.base,
             parameters: vec![0; PARAMETERS],
             parameter_base: options.parameters,
+            white_balance: None,
             registers: RegisterStub::new(options.registers)?,
             words: vec![0; WORDS],
             jobs: 0,
         })
+    }
+
+    pub fn attach_white_balance(&mut self, page: ParameterHandle) {
+        self.white_balance = Some(page);
+    }
+
+    /// Red, green and blue gains, 256 for one.
+    fn white_balance(&self) -> Result<[i32; 3], String> {
+        let Some(page) = &self.white_balance else {
+            return Ok([256; 3]);
+        };
+        let page = page.lock().map_err(|_| "white balance page poisoned")?;
+        if page.words[0] & 1 << 24 == 0 {
+            return Ok([256; 3]);
+        }
+        let (red, blue) = (page.words[0x48 / 4], page.words[0x4c / 4]);
+        if (red ^ blue) & 0x7fff != 0 {
+            return Err("EXR white balance has two green gains".into());
+        }
+        Ok([red >> 16, red, blue >> 16].map(|gain| (gain & 0x7fff) as i32))
     }
 
     fn word(&self, offset: usize) -> u32 {
@@ -231,6 +256,7 @@ impl ExrStillEngine {
                 [words[0], words[0] >> 16, words[1]].map(signed13)
             })
         };
+        let gains = self.white_balance()?;
         let mut samples = vec![0u16; width];
         self.each_line(
             cx,
@@ -240,7 +266,9 @@ impl ExrStillEngine {
             |cx, row, colors| {
                 for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
                     let terms = matrix[self.color(from[0] + column, from[1] + row)];
-                    let sum: i32 = (0..3).map(|c| terms[c] * rgb[c]).sum();
+                    let sum: i32 = (0..3)
+                        .map(|c| terms[c] * ((rgb[c] * gains[c] + 128) >> 8))
+                        .sum();
                     *sample = ((sum + 512) >> 10).clamp(0, 4095) as u16;
                 }
                 let at = (y + row) * output / 2 * 3 + x / 2 * 3;

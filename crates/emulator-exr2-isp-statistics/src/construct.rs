@@ -20,12 +20,13 @@ fn statistics(builder: Builder<'_>, model: Model) -> Result<Built, String> {
         frames,
         images,
         grid,
+        shared_parameters,
     } = model
     else {
         return Err("constructor called for another model kind".into());
     };
     let options = decode(options)?;
-    Ok(Built::Device(Box::new(crate::producer::Block18000::new(
+    let mut producer = crate::producer::Block18000::new(
         options,
         crate::producer::Wiring {
             grid: grid
@@ -47,7 +48,13 @@ fn statistics(builder: Builder<'_>, model: Model) -> Result<Built, String> {
                 .cloned()
                 .ok_or_else(|| format!("missing statistics frames {frames}"))?,
         },
-    )?)))
+    )?;
+    if let Some(name) = shared_parameters {
+        producer.share_parameters(fujimod_emulator_exr2_images::image_wire!(
+            resources, id, name, Parameters
+        ));
+    }
+    Ok(Built::Device(Box::new(producer)))
 }
 
 fn phase_detection(builder: Builder<'_>, model: Model) -> Result<Built, String> {

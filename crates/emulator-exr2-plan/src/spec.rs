@@ -507,6 +507,9 @@ pub enum Model {
         frames: String,
         images: String,
         grid: Option<String>,
+        /// Parameter wire that receives this block's parameter page.
+        #[serde(default)]
+        shared_parameters: Option<String>,
     },
     PhaseDetection {
         options: serde_json::Value,
@@ -568,6 +571,9 @@ pub enum Model {
     /// One EXR still image engine; options name which and carry its register stand-in.
     ExrStillEngine {
         options: serde_json::Value,
+        /// The page with the white balance, shared by the statistics block.
+        #[serde(default)]
+        white_balance: Option<String>,
     },
     /// EXR Pro JPEG codec page and its DMA page; options carry both bases and both interrupts.
     ExrProJpeg {

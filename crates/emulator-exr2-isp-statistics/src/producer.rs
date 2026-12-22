@@ -146,6 +146,8 @@ pub struct Block18000 {
     wiring: Wiring,
     registers: Box<[u32; 1024]>,
     global: Box<[u32; 3328]>,
+    /// The parameter page's first words, for an engine that shares the page.
+    shared: Option<fujimod_emulator_imaging::exr2_isp::parameters::ParameterHandle>,
     stop_due: Option<u64>,
     ack_due: [Option<u64>; 2],
     ack_step: AckStep,
@@ -217,6 +219,7 @@ impl Block18000 {
             wiring,
             registers: Box::new([0; 1024]),
             global: Box::new([0; 3328]),
+            shared: None,
             stop_due: None,
             ack_due: [None; 2],
             ack_step: AckStep::Clear,
@@ -243,6 +246,13 @@ impl Block18000 {
         } else {
             Err("unknown statistics register".into())
         }
+    }
+    /// Publish stored parameter words to another engine of the same page.
+    pub fn share_parameters(
+        &mut self,
+        shared: fujimod_emulator_imaging::exr2_isp::parameters::ParameterHandle,
+    ) {
+        self.shared = Some(shared);
     }
     fn mask(global: bool, o: usize) -> Option<u32> {
         Some(if global {
@@ -1000,6 +1010,15 @@ impl Device for Block18000 {
             }
             if g {
                 self.global[o / 4] = v;
+                if let Some(shared) = &self.shared
+                    && let Some(word) = shared
+                        .lock()
+                        .map_err(|_| "shared image parameters poisoned")?
+                        .words
+                        .get_mut(o / 4)
+                {
+                    *word = v;
+                }
             } else {
                 self.registers[o / 4] = v;
             }
