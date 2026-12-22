@@ -240,7 +240,9 @@ impl ExrSensorControl {
             let at = |x: usize| {
                 let color = usize::from(still.cfa[(y & 1) * 2 + (x & 1)]);
                 match &offsets {
-                    Some(offsets) => offsets.sample(y, x)[color] >> 2,
+                    Some(offsets) => {
+                        offsets.sample(offsets.rows[y], offsets.columns[x])[color] >> 2
+                    }
                     None => exposed.sample(x, y, grid)[color] >> 2,
                 }
             };

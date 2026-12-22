@@ -153,3 +153,112 @@ fn transfers_outside_the_known_record_refuse() {
     assert!(refusal(&[(0x84, 0x10002)], [2, 8, 0]).contains("three-byte"));
     assert!(refusal(&[], [0x81, 8, 0]).contains("unknown device 0x81"));
 }
+
+#[test]
+fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
+    use fujimod_emulator_image_formation::{optics, radiometric::Renderer};
+    use fujimod_emulator_imaging::exposure::{Calibration, Exposure};
+    use fujimod_emulator_imaging::optics::{Illumination, Spec};
+    use fujimod_emulator_imaging::scene::frames::Pixels;
+    use fujimod_emulator_imaging::scene::{Frame, FramePixels, ImageFrames, SensorFrames};
+    use std::sync::{Arc, Mutex};
+    // Left half red, right half blue; the lower rows are black.
+    let pixels: Vec<u8> = (0..8)
+        .flat_map(|y| {
+            (0..12).flat_map(move |x| match (y < 4, x < 6) {
+                (true, true) => [255, 0, 0],
+                (true, false) => [0, 0, 255],
+                _ => [0; 3],
+            })
+        })
+        .collect();
+    let mut sensor =
+        SensorFrames::new(Frame::new(12, 8, FramePixels::Rgb24(pixels.into())).unwrap());
+    sensor.latch(10).unwrap();
+    let projection = optics::Projection::new(
+        Spec {
+            focus: "focus".into(),
+            focal_length_mm: 23.,
+            subject_distance_mm: 1e9,
+            sensor_width_mm: 23.6,
+            relative_illumination: Illumination::Uniform,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let image = Renderer::new(
+        Calibration {
+            full_scale: 16380,
+            reference_white: [256; 3],
+            saturation_lux_seconds: 1.,
+            color_sample_weights: [1, 2, 1],
+        },
+        Arc::new(Mutex::new(sensor)),
+        Arc::new(Mutex::new(Exposure {
+            seconds: 0.01,
+            analog_gain: 1.,
+        })),
+        Arc::new(Mutex::new(4.)),
+        Arc::default(),
+        Some(projection),
+    )
+    .unwrap()
+    .capture()
+    .unwrap()
+    .unwrap();
+    let images = ImageFrames::new(fujimod_emulator_imaging::analysis::ImageLayout {
+        width: 12,
+        height: 8,
+        stride: 24,
+    })
+    .unwrap();
+    images.0.lock().unwrap().pixels = Pixels::Sensor(image);
+    let options: Options = serde_json::from_value(json!({
+        "registers": {"base": BASE, "size": 0x1000},
+        "pixel_clock_hz": 54_000_000, "ticks_per_second": 24_000_000, "idle_frame_ticks": 800_000,
+        "sync": [],
+        "sensor": {"address": 2, "shutter": 8, "gains": [0x1d, 0x1f, 0x21, 0x23], "gain_full": 4095},
+        "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "completion_ticks": 500,
+                  "line": {"Core": {"core": 0, "line": 32}}},
+    }))
+    .unwrap();
+    let mut d = ExrSensorControl::new(
+        options,
+        Wiring {
+            exposure: Default::default(),
+            edges: Default::default(),
+            images: Some(images),
+        },
+    )
+    .unwrap();
+    let mut h = TestHost::new();
+    for (o, v) in [(0x4a4, 0x4000_4000), (0x4ac, 24), (0x4, 1)] {
+        write(&mut d, &mut h, BASE + o, v);
+    }
+    assert_eq!(h.ram[0x4000..0x4100], [0; 256]);
+    write(&mut d, &mut h, BASE + 0x4a0, 0x1030_0000);
+    write(&mut d, &mut h, BASE + 4, 0x10001);
+    advance(&mut d, &mut h, 499);
+    assert_eq!(h.irqs, []);
+    advance_from_checkpoint(&mut d, &mut h, 500);
+    assert_eq!(h.irqs, [(0, 32)]);
+    let sample = |x: usize, y: usize| {
+        let p = &h.ram[0x4000 + y * 24 + x / 2 * 3..][..3];
+        if x & 1 == 0 {
+            u16::from(p[0]) | u16::from(p[1] & 15) << 8
+        } else {
+            u16::from(p[1] >> 4) | u16::from(p[2]) << 4
+        }
+    };
+    // Away from the edges between colors.
+    for (x, y, lit) in [
+        (2, 0, true),
+        (3, 1, false),
+        (3, 0, false),
+        (8, 0, false),
+        (9, 1, true),
+        (2, 6, false),
+    ] {
+        assert_eq!(sample(x, y) > 1000, lit, "{x},{y} = {}", sample(x, y));
+    }
+}
