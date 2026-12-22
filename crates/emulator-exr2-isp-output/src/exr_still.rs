@@ -16,7 +16,8 @@
 //! - `raw`: a page shared with the statistics block holds the white balance:
 //!   +0x00 bit 24 enables it, +0x48 has red and green and +0x4c blue and green,
 //!   high half first, 256 for one. Bit 0 enables the black levels before it: one
-//!   half of +0x04 and +0x08 a Bayer site, low half first, in 14 bits. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
+//!   half of +0x04 and +0x08 a Bayer site, low half first, in 14 bits. Bit 16
+//!   enables the lens shading correction between them, see [`Shading`]. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
 //!   of signed 13-bit terms with 1024 for one.
 //! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
 //!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
@@ -30,7 +31,7 @@
 //! Inferred: the gain curve's segment widths, a neutral color gain in the five
 //! luma bands, and the intermediate forms: finished colors stay on their Bayer
 //! sites, in 12 bits after `raw` and 8 after start bit 3. Missing colors are
-//! nearest-neighbor averages. Lens shading, noise reduction and
+//! nearest-neighbor averages. Noise reduction and
 //! the sharpening kernel (+0x504..+0x51c) are not modeled. Data moves when a
 //! job starts; completion and every other start belong to the declared register
 //! stand-in.
@@ -96,6 +97,49 @@ fn unpack12(bytes: &[u8]) -> impl Iterator<Item = u16> {
     })
 }
 
+/// The radial gain at the shared page's +0x24: the center, high half across.
+/// +0x2c has two doublings plus one, across and down, and a scale, which make
+/// the squared distance t reach 1 near the corner. Each color's gain is
+/// constant + (first * t + second * t * t) * 4 in 1/2048, from +0x30 (first
+/// high, second low) and +0x3c. The form of the sum is inferred: with the X100
+/// 2.11 firmware's F2 values it gives the corner gain of a real X100's JPEG.
+struct Shading {
+    center: [i64; 2],
+    doublings: [u32; 2],
+    scale: i64,
+    first: [i64; 3],
+    second: [i64; 3],
+    constant: [i64; 3],
+}
+
+impl Shading {
+    fn new(word: impl Fn(usize) -> u32) -> Self {
+        let color = |base: usize, shift: u32| {
+            std::array::from_fn(|c| i64::from(word(base + c * 4) >> shift & 0xfff))
+        };
+        let (center, control) = (word(0x24), word(0x2c));
+        Self {
+            center: [center >> 16, center].map(|v| i64::from(v & 0x1fff)),
+            doublings: [control >> 24, control >> 16].map(|v| (v & 0x3f).saturating_sub(1).min(8)),
+            scale: i64::from(control & 0x1fff),
+            first: color(0x30, 16),
+            second: color(0x30, 0),
+            constant: color(0x3c, 0),
+        }
+    }
+
+    /// Red, green and blue gains at an input sample, 2048 for one.
+    fn gains(&self, x: usize, y: usize) -> [i32; 3] {
+        let dx = (x as i64 - self.center[0]) << self.doublings[0];
+        let dy = (y as i64 - self.center[1]) << self.doublings[1];
+        let t = ((dx * dx + dy * dy) * self.scale).min((1 << 32) - 1);
+        let square = (t >> 15) * (t >> 15);
+        std::array::from_fn(|c| {
+            (self.constant[c] + ((self.first[c] * t + self.second[c] * square) >> 28)) as i32
+        })
+    }
+}
+
 impl ExrStillEngine {
     pub fn new(options: Options) -> Result<Self, String> {
         if options.registers.size < 0x60 || options.cfa.iter().any(|&c| c > 2) {
@@ -140,6 +184,22 @@ impl ExrStillEngine {
         Ok(std::array::from_fn(|c| {
             (sums[c] + counts[c] / 2) / counts[c].max(1)
         }))
+    }
+
+    fn shading(&self) -> Result<Option<Shading>, String> {
+        let Some(page) = &self.white_balance else {
+            return Ok(None);
+        };
+        let page = page.lock().map_err(|_| "white balance page poisoned")?;
+        if page.words[0] & 1 << 17 != 0
+            && page.words[0x800 / 4..0x1000 / 4]
+                .iter()
+                .flat_map(|word| [word & 0xffff, word >> 16])
+                .any(|gain| gain != 0 && gain != 0x100)
+        {
+            return Err("EXR still engine has a color gain map, which is not modeled".into());
+        }
+        Ok((page.words[0] & 1 << 16 != 0).then(|| Shading::new(|offset| page.words[offset / 4])))
     }
 
     /// Red, green and blue gains, 256 for one.
@@ -279,6 +339,7 @@ impl ExrStillEngine {
             })
         };
         let (black, gains) = (self.black()?, self.white_balance()?);
+        let shading = self.shading()?;
         let mut samples = vec![0u16; width];
         self.each_line(
             cx,
@@ -287,9 +348,14 @@ impl ExrStillEngine {
             self.read_raw(0x3c, input),
             |cx, row, colors| {
                 for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
+                    let mut rgb: [i32; 3] = std::array::from_fn(|c| rgb[c] - black[c]);
+                    if let Some(shading) = &shading {
+                        let shade = shading.gains(from[0] + column, from[1] + row);
+                        rgb = std::array::from_fn(|c| (rgb[c] * shade[c]) >> 11);
+                    }
                     let terms = matrix[self.color(from[0] + column, from[1] + row)];
                     let sum: i32 = (0..3)
-                        .map(|c| terms[c] * (((rgb[c] - black[c]) * gains[c] + 128) >> 8))
+                        .map(|c| terms[c] * ((rgb[c] * gains[c] + 128) >> 8))
                         .sum();
                     *sample = ((sum + 512) >> 10).clamp(0, 4095) as u16;
                 }
