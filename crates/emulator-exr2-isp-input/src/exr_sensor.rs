@@ -133,6 +133,8 @@ struct Leaf {
     frame_start: u64,
     /// +0xa0 and +0xa4.
     comparator: [u32; 2],
+    /// Comparator 0 was armed while the frames were stopped.
+    armed: bool,
     /// The shutter register changed since the last frame began.
     shutter_written: bool,
     opens: Option<u64>,
@@ -481,15 +483,22 @@ impl Device for ExrSensorControl {
                     self.state.exposing = self.exposure();
                     self.begin_frame(cx.now());
                     self.state.next_frame = Some(cx.now() + self.frame_ticks());
+                    let armed = std::mem::take(&mut self.state.leaf.armed);
+                    if let Some(still) = self.options.still.filter(|_| armed) {
+                        self.arm_leaf(cx.now(), still);
+                    }
                 }
                 self.state.leaf.stopped = stopped;
             }
             0xa0 if size == 4 => {
                 let armed = word & !self.state.leaf.comparator[0] & 1 << 16 != 0;
                 self.state.leaf.comparator[0] = word;
-                if let Some(still) = self.options.still.filter(|_| armed) {
+                if armed && self.state.leaf.stopped {
+                    self.state.leaf.armed = true;
+                } else if let Some(still) = self.options.still.filter(|_| armed) {
                     self.arm_leaf(cx.now(), still);
                 } else if word & 1 << 16 == 0 {
+                    self.state.leaf.armed = false;
                     self.state.leaf.closes = None;
                 }
             }

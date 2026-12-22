@@ -320,6 +320,12 @@ fn the_leaf_shutter_closes_the_requested_exposure() {
         send(&mut d, &mut h, [2, 9, high]);
         write(&mut d, &mut h, BASE + 0xa0, 0x4003);
         write(&mut d, &mut h, BASE + 0xa4, 0x8cc << 16 | close);
+        // Short times arm it before the frames restart, and some time passes.
+        advance(&mut d, &mut h, 16_000);
+        if extra == 0 {
+            write(&mut d, &mut h, BASE + 0xa0, 0x14003);
+        }
+        advance(&mut d, &mut h, 32_000);
         write(&mut d, &mut h, BASE + 0x58, 1);
         // Long times arm the comparator at a later frame's interrupt.
         for _ in 0..extra {
@@ -329,7 +335,9 @@ fn the_leaf_shutter_closes_the_requested_exposure() {
             assert_eq!(h.irqs, [(0, 35)]);
             h.irqs.clear();
         }
-        write(&mut d, &mut h, BASE + 0xa0, 0x14003);
+        if extra != 0 {
+            write(&mut d, &mut h, BASE + 0xa0, 0x14003);
+        }
         while h.irqs.is_empty() {
             let next = d.next_deadline(h.now).unwrap();
             advance_from_checkpoint(&mut d, &mut h, next);
