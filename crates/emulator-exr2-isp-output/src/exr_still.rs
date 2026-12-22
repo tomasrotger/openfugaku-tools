@@ -11,15 +11,30 @@
 //! filter margin. Start bit 3 turns packed 12-bit RAW into 8-bit samples; bit
 //! 0 turns those into packed 4:2:2 pictures (Y0 Y1 Cb Cr).
 //!
-//! The register layout and the picture sizes come from one observed still. The
-//! 8-bit form of the intermediate samples is inferred from its margins and
-//! buffer spacing. Declared, not measured: no RAW correction, an sRGB tone
-//! curve, nearest-neighbor averages for the missing colors and full-range
-//! BT.601. The parameter tables are not read. Data moves when a job starts;
-//! completion and every other start belong to the declared register stand-in.
+//! Each engine reads the parameter page its driver loads before a job:
+//!
+//! - `raw`: +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
+//!   of signed 13-bit terms with 1024 for one.
+//! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
+//!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
+//!   then green and blue, 32 in all) and +0x108..+0x12c the gain's 19 control
+//!   points, 512 for one. +0x130 and +0x134 hold the tone curve's nine segment
+//!   widths, 16 << n, and +0x138..+0x16c its 28 control points, 14 bits.
+//! - `color`, start bit 0: +0x520 bit 0 enables the color difference gains in
+//!   +0x524 and +0x528, 1024 for one, with their cross terms in the high halves.
+//!
+//! The arithmetic is the EXR II film stage's, whose tables have the same form.
+//! Inferred: the gain curve's segment widths, a neutral color gain in the five
+//! luma bands, and the intermediate forms: finished colors stay on their Bayer
+//! sites, in 12 bits after `raw` and 8 after start bit 3. Missing colors are
+//! nearest-neighbor averages. White balance, lens shading, noise reduction and
+//! the sharpening kernel (+0x504..+0x51c) are not modeled. Data moves when a
+//! job starts; completion and every other start belong to the declared register
+//! stand-in.
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::exr::register_stub::{self, RegisterStub};
 use fujimod_emulator_devices::{Cx, Device};
+use fujimod_emulator_imaging::film::bezier;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,11 +50,14 @@ pub enum Engine {
 pub struct Options {
     pub registers: register_stub::Options,
     pub engine: Engine,
+    /// Page of the engine's image parameters.
+    pub parameters: u64,
     /// Color (0 red, 1 green, 2 blue) of the 2 x 2 samples at the input address.
     pub cfa: [u8; 4],
 }
 
 const WORDS: usize = 0x60 / 4;
+const PARAMETERS: usize = 0x1000 / 4;
 
 pub struct ExrStillEngine {
     engine: Engine,
@@ -47,22 +65,21 @@ pub struct ExrStillEngine {
     base: u64,
     registers: RegisterStub,
     words: Vec<u32>,
+    parameters: Vec<u32>,
+    parameter_base: u64,
     jobs: u64,
 }
 
-/// Eight-bit sRGB code of each 12-bit linear sample.
-fn tone_curve() -> Vec<u8> {
-    (0..4096)
-        .map(|v| {
-            let linear = f64::from(v) / 4095.;
-            let code = if linear <= 0.003_130_8 {
-                linear * 12.92
-            } else {
-                1.055 * libm::pow(linear, 1. / 2.4) - 0.055
-            };
-            libm::rint(code * 255.) as u8
-        })
-        .collect()
+fn signed13(value: u32) -> i32 {
+    ((value << 19) as i32) >> 19
+}
+
+fn pack12(samples: &[u16]) -> impl Iterator<Item = u8> {
+    samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|&[a, b]| [a as u8, (a >> 8) as u8 | (b as u8) << 4, (b >> 4) as u8])
 }
 
 fn unpack12(bytes: &[u8]) -> impl Iterator<Item = u16> {
@@ -86,6 +103,8 @@ impl ExrStillEngine {
             engine: options.engine,
             cfa: options.cfa,
             base: options.registers.base,
+            parameters: vec![0; PARAMETERS],
+            parameter_base: options.parameters,
             registers: RegisterStub::new(options.registers)?,
             words: vec![0; WORDS],
             jobs: 0,
@@ -122,98 +141,224 @@ impl ExrStillEngine {
             .ok_or_else(|| "EXR still engine tile is empty".into())
     }
 
-    fn copy_raw(&self, cx: &mut Cx<'_>) -> Result<(), String> {
-        let ([x, y, width, height], [from_x, from_y]) = self.tile()?;
-        let (input, output) = (self.pair(0x30).1, self.pair(0x38).0);
-        if (x | from_x | width | input | output) & 1 != 0
-            || from_x + width > input
-            || x + width > output
-        {
-            return Err("EXR RAW job splits a sample pair or leaves its line".into());
-        }
-        let mut line = vec![0; width / 2 * 3];
-        for row in 0..height {
-            let at = (from_y + row) * input / 2 * 3 + from_x / 2 * 3;
-            cx.ram_read(self.address(0x3c) + at as u64, &mut line)?;
-            let at = (y + row) * output / 2 * 3 + x / 2 * 3;
-            cx.ram_write(self.address(0x48) + at as u64, &line)?;
-        }
-        Ok(())
+    fn parameter(&self, offset: usize) -> u32 {
+        self.parameters[offset / 4]
     }
 
-    fn tone(&self, cx: &mut Cx<'_>) -> Result<(), String> {
-        let ([x, y, width, height], [from_x, from_y]) = self.tile()?;
-        let (input, output) = (self.pair(0x30).1, self.pair(0x34).0);
-        if (from_x | width | input) & 1 != 0 || from_x + width > input || x + width > output {
-            return Err("EXR tone job splits a sample pair or leaves its line".into());
-        }
-        let curve = tone_curve();
-        let mut line = vec![0; width / 2 * 3];
-        for row in 0..height {
-            let at = (from_y + row) * input / 2 * 3 + from_x / 2 * 3;
-            cx.ram_read(self.address(0x38) + at as u64, &mut line)?;
-            let samples: Vec<u8> = unpack12(&line).map(|v| curve[usize::from(v)]).collect();
-            let at = (y + row) * output + x;
-            cx.ram_write(self.address(0x40) + at as u64, &samples)?;
-        }
-        Ok(())
+    /// Halfword `index` of a table of packed pairs.
+    fn point(&self, offset: usize, index: usize) -> u32 {
+        self.parameter(offset + index / 2 * 4) >> (index % 2 * 16) & 0xffff
     }
 
-    fn picture(&self, cx: &mut Cx<'_>) -> Result<(), String> {
-        let ([x, y, width, height], [from_x, from_y]) = self.tile()?;
-        let (input, output) = (self.pair(0x30).1, self.pair(0x34).0);
-        if (x | width) & 1 != 0
-            || from_x == 0
-            || from_y == 0
-            || from_x + width >= input
-            || x + width > output
-        {
-            return Err("EXR color job splits a chroma pair or leaves its line".into());
+    /// Hand every line of the tile to `line` with all three colors at each
+    /// sample. `read` fetches input samples from an even column.
+    fn each_line(
+        &self,
+        cx: &mut Cx<'_>,
+        [width, height]: [usize; 2],
+        [from_x, from_y]: [usize; 2],
+        read: impl Fn(&Cx<'_>, usize, usize, &mut [u16]) -> Result<(), String>,
+        mut line: impl FnMut(&mut Cx<'_>, usize, &[[i32; 3]]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if from_x < 2 || from_y == 0 {
+            return Err("EXR still engine job has no filter margin".into());
         }
-        // One sample around the tile completes every pixel's colors.
-        let columns = width + 2;
-        let mut lines = vec![0; columns * 3];
-        let read = |cx: &Cx<'_>, row: usize, line: &mut [u8]| {
-            cx.ram_read(self.address(0x38) + (row * input + from_x - 1) as u64, line)
-        };
-        read(cx, from_y - 1, &mut lines[columns..columns * 2])?;
-        read(cx, from_y, &mut lines[columns * 2..])?;
-        let mut picture = vec![0; width * 2];
+        // Whole sample pairs with at least one neighbor on each side.
+        let first = (from_x - 1) & !1;
+        let columns = (from_x + width + 2 - first) & !1;
+        let skip = from_x - first;
+        let mut rows = vec![0u16; columns * 3];
+        read(cx, from_y - 1, first, &mut rows[columns..columns * 2])?;
+        read(cx, from_y, first, &mut rows[columns * 2..])?;
+        let mut colors = vec![[0; 3]; width];
         for row in 0..height {
-            lines.copy_within(columns.., 0);
-            read(cx, from_y + row + 1, &mut lines[columns * 2..])?;
-            let pixel = |column: usize| {
+            rows.copy_within(columns.., 0);
+            read(cx, from_y + row + 1, first, &mut rows[columns * 2..])?;
+            for (column, out) in colors.iter_mut().enumerate() {
                 let (mut sums, mut counts) = ([0i32; 3], [0i32; 3]);
                 let own = self.color(from_x + column, from_y + row);
                 for dy in 0..3 {
                     for dx in 0..3 {
                         let color = self.color(from_x + column + dx + 1, from_y + row + dy + 1);
                         if color != own || (dx, dy) == (1, 1) {
-                            sums[color] += i32::from(lines[dy * columns + column + dx]);
+                            sums[color] += i32::from(rows[dy * columns + skip + column + dx - 1]);
                             counts[color] += 1;
                         }
                     }
                 }
-                std::array::from_fn::<i32, 3, _>(|c| (sums[c] + counts[c] / 2) / counts[c].max(1))
-            };
-            for (pair, out) in picture.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (a, b) = (pixel(pair * 2), pixel(pair * 2 + 1));
-                let luma = |p: [i32; 3]| (p[0] * 19595 + p[1] * 38470 + p[2] * 7471 + 32768) >> 16;
-                let chroma = |weights: [i32; 3]| {
-                    let sum: i32 = (0..3).map(|c| (a[c] + b[c]) * weights[c]).sum();
-                    ((sum + (257 << 16)) >> 17).clamp(0, 255) as u8
-                };
-                *out = [
-                    luma(a) as u8,
-                    luma(b) as u8,
-                    chroma([-11059, -21709, 32768]),
-                    chroma([32768, -27439, -5329]),
-                ];
+                *out = std::array::from_fn(|c| (sums[c] + counts[c] / 2) / counts[c].max(1));
             }
-            let at = ((y + row) * output + x) * 2;
-            cx.ram_write(self.address(0x40) + at as u64, &picture)?;
+            line(cx, row, &colors)?;
         }
         Ok(())
+    }
+
+    /// Packed 12-bit input samples at a register's address.
+    fn read_raw(
+        &self,
+        address: usize,
+        pitch: usize,
+    ) -> impl Fn(&Cx<'_>, usize, usize, &mut [u16]) -> Result<(), String> + '_ {
+        move |cx, row, column, samples| {
+            let mut bytes = vec![0; samples.len() / 2 * 3];
+            let at = row * pitch / 2 * 3 + column / 2 * 3;
+            cx.ram_read(self.address(address) + at as u64, &mut bytes)?;
+            samples
+                .iter_mut()
+                .zip(unpack12(&bytes))
+                .for_each(|(sample, value)| *sample = value);
+            Ok(())
+        }
+    }
+
+    fn correct_raw(&self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let ([x, y, width, height], from) = self.tile()?;
+        let (input, output) = (self.pair(0x30).1, self.pair(0x38).0);
+        if (x | from[0] | width | input | output) & 1 != 0
+            || from[0] + width + 2 > input
+            || x + width > output
+        {
+            return Err("EXR RAW job splits a sample pair or leaves its line".into());
+        }
+        let matrix: [[i32; 3]; 3] = if self.parameter(0x100) & 0x10 == 0 {
+            [[1024, 0, 0], [0, 1024, 0], [0, 0, 1024]]
+        } else {
+            std::array::from_fn(|row| {
+                let words = [
+                    self.parameter(0x118 + row * 8),
+                    self.parameter(0x11c + row * 8),
+                ];
+                [words[0], words[0] >> 16, words[1]].map(signed13)
+            })
+        };
+        let mut samples = vec![0u16; width];
+        self.each_line(
+            cx,
+            [width, height],
+            from,
+            self.read_raw(0x3c, input),
+            |cx, row, colors| {
+                for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
+                    let terms = matrix[self.color(from[0] + column, from[1] + row)];
+                    let sum: i32 = (0..3).map(|c| terms[c] * rgb[c]).sum();
+                    *sample = ((sum + 512) >> 10).clamp(0, 4095) as u16;
+                }
+                let at = (y + row) * output / 2 * 3 + x / 2 * 3;
+                let bytes: Vec<u8> = pack12(&samples).collect();
+                cx.ram_write(self.address(0x48) + at as u64, &bytes)
+            },
+        )
+    }
+
+    /// The gain of each 12-bit luminance and the 8-bit tone of each 12-bit level.
+    fn tone_tables(&self) -> (Vec<i32>, Vec<u8>) {
+        if self.parameter(0x100) & 1 == 0 {
+            return (vec![512; 4096], (0..4096).map(|v| (v >> 4) as u8).collect());
+        }
+        let gains: [i64; 19] = std::array::from_fn(|i| i64::from(self.point(0x108, i) & 0x1fff));
+        let points: [i64; 28] = std::array::from_fn(|i| i64::from(self.point(0x138, i) & 0x3fff));
+        let widths: [usize; 9] =
+            std::array::from_fn(|i| 16 << (self.parameter(0x130 + i / 8 * 4) >> (i % 8 * 4) & 7));
+        (
+            (0..4096)
+                .map(|x| bezier(&gains, &[128, 128, 256, 512, 1024, 2048], x) as i32)
+                .collect(),
+            (0..4096)
+                .map(|x| (bezier(&points, &widths, x) >> 6).clamp(0, 255) as u8)
+                .collect(),
+        )
+    }
+
+    fn tone(&self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let ([x, y, width, height], from) = self.tile()?;
+        let (input, output) = (self.pair(0x30).1, self.pair(0x34).0);
+        if (from[0] | width | input) & 1 != 0 || from[0] + width + 2 > input || x + width > output {
+            return Err("EXR tone job splits a sample pair or leaves its line".into());
+        }
+        let (gains, curve) = self.tone_tables();
+        let weights = [8, 16, 24].map(|shift| (self.parameter(0x104) >> shift & 0x3f) as i32);
+        let mut samples = vec![0u8; width];
+        self.each_line(
+            cx,
+            [width, height],
+            from,
+            self.read_raw(0x38, input),
+            |cx, row, colors| {
+                for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
+                    let sum: i32 = (0..3).map(|c| weights[c] * rgb[c]).sum();
+                    let gain = gains[(sum >> 5).min(4095) as usize];
+                    let own = rgb[self.color(from[0] + column, from[1] + row)];
+                    *sample = curve[(own * gain >> 9).min(4095) as usize];
+                }
+                let at = (y + row) * output + x;
+                cx.ram_write(self.address(0x40) + at as u64, &samples)
+            },
+        )
+    }
+
+    fn picture(&self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let ([x, y, width, height], from) = self.tile()?;
+        let (input, output) = (self.pair(0x30).1, self.pair(0x34).0);
+        if (x | width) & 1 != 0 || from[0] + width + 2 > input || x + width > output {
+            return Err("EXR color job splits a chroma pair or leaves its line".into());
+        }
+        // Red difference, its cross term, blue difference, its cross term.
+        let gains = if self.parameter(0x520) & 1 == 0 {
+            [1024, 0, 1024, 0]
+        } else {
+            let (cr, cb) = (self.parameter(0x524), self.parameter(0x528));
+            [cr, cr >> 16, cb, cb >> 16].map(signed13)
+        };
+        let mut picture = vec![0; width * 2];
+        self.each_line(
+            cx,
+            [width, height],
+            from,
+            |cx, row, column, samples| {
+                let mut bytes = vec![0; samples.len()];
+                let at = row * input + column;
+                cx.ram_read(self.address(0x38) + at as u64, &mut bytes)?;
+                samples
+                    .iter_mut()
+                    .zip(bytes)
+                    .for_each(|(sample, value)| *sample = value.into());
+                Ok(())
+            },
+            |cx, row, colors| {
+                for (pair, out) in colors
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(picture.as_chunks_mut::<4>().0)
+                {
+                    let [a, b] = pair.map(|[r, g, b]| {
+                        let luma = (306 * r + 601 * g + 117 * b + 512) >> 10;
+                        let (red, blue) = (r - luma, b - luma);
+                        let difference = |own: i32, cross: i32, scale: i32| {
+                            let sum = (own + cross) >> 10;
+                            (sum * scale) >> 10
+                        };
+                        [
+                            luma,
+                            difference(gains[2] * blue, gains[3] * red, 578),
+                            difference(gains[0] * red, gains[1] * blue, 730),
+                        ]
+                    });
+                    let chroma = |c: usize| (128 + ((a[c] + b[c]) >> 1)).clamp(0, 255) as u8;
+                    *out = [a[0] as u8, b[0] as u8, chroma(1), chroma(2)];
+                }
+                let at = ((y + row) * output + x) * 2;
+                cx.ram_write(self.address(0x40) + at as u64, &picture)
+            },
+        )
+    }
+
+    /// The parameter word an access names. Others fall to the engine's page.
+    fn parameter_index(&self, address: u64, size: u8) -> Option<usize> {
+        address
+            .checked_sub(self.parameter_base)
+            .filter(|&o| o < 0x1000 && size == 4 && o & 3 == 0)
+            .map(|o| o as usize / 4)
     }
 
     fn color(&self, x: usize, y: usize) -> usize {
@@ -223,16 +368,18 @@ impl ExrStillEngine {
 
 impl Device for ExrStillEngine {
     fn checkpoint(&self) -> Result<Checkpoint, String> {
-        Ok(Checkpoint::encode(self.name(), &(&self.words, self.jobs))?
-            .with_children(vec![self.registers.checkpoint()?]))
+        Ok(
+            Checkpoint::encode(self.name(), &(&self.words, &self.parameters, self.jobs))?
+                .with_children(vec![self.registers.checkpoint()?]),
+        )
     }
 
     fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
-        let (words, _): (Vec<u32>, u64) = saved.decode(self.name())?;
+        let (words, parameters, _): (Vec<u32>, Vec<u32>, u64) = saved.decode(self.name())?;
         let [registers] = saved.children() else {
             return Err("EXR still engine checkpoint lacks its registers".into());
         };
-        if words.len() != WORDS || !saved.blobs().is_empty() {
+        if words.len() != WORDS || parameters.len() != PARAMETERS || !saved.blobs().is_empty() {
             return Err("EXR still engine checkpoint differs".into());
         }
         self.registers.validate_checkpoint(registers)
@@ -241,7 +388,7 @@ impl Device for ExrStillEngine {
     fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
         self.registers.restore_checkpoint(&saved.children()[0])?;
-        (self.words, self.jobs) = saved.decode(self.name())?;
+        (self.words, self.parameters, self.jobs) = saved.decode(self.name())?;
         Ok(())
     }
 
@@ -257,10 +404,17 @@ impl Device for ExrStillEngine {
     }
 
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
+        if let Some(index) = self.parameter_index(address, size) {
+            return self.parameters[index].into();
+        }
         self.registers.read(cx, address, size)
     }
 
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
+        if let Some(index) = self.parameter_index(address, size) {
+            self.parameters[index] = value as u32;
+            return;
+        }
         self.registers.write(cx, address, size, value);
         let offset = address.wrapping_sub(self.base);
         if offset >= (WORDS * 4) as u64 {
@@ -275,7 +429,7 @@ impl Device for ExrStillEngine {
             return;
         }
         let result = match (self.engine, value) {
-            (Engine::Raw, 1) => self.copy_raw(cx),
+            (Engine::Raw, 1) => self.correct_raw(cx),
             (Engine::Color, 8) => self.tone(cx),
             (Engine::Color, 1) => self.picture(cx),
             _ => return,
@@ -295,13 +449,15 @@ impl Device for ExrStillEngine {
     }
 
     fn save(&self) -> Value {
-        json!({"words": self.words, "jobs": self.jobs, "registers": self.registers.save()})
+        json!({"words": self.words, "parameters": self.parameters, "jobs": self.jobs, "registers": self.registers.save()})
     }
 
     fn restore(&mut self, value: &Value) -> Result<(), String> {
         self.registers.restore(&value["registers"])?;
         self.words = serde_json::from_value(value["words"].clone())
             .map_err(|error| format!("invalid EXR still engine state: {error}"))?;
+        self.parameters = serde_json::from_value(value["parameters"].clone())
+            .map_err(|error| format!("invalid EXR still engine parameters: {error}"))?;
         self.jobs = value["jobs"].as_u64().unwrap_or(0);
         Ok(())
     }

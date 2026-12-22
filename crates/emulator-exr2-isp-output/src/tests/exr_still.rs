@@ -3,10 +3,17 @@ use fujimod_emulator_devices::test_host::*;
 use serde_json::json;
 
 const BASE: u64 = 0xfff31000;
+const PARAMETERS: u64 = 0xfff21000;
+
+fn load(d: &mut ExrStillEngine, h: &mut TestHost, words: &[(u64, u32)]) {
+    for &(offset, value) in words {
+        write(d, h, PARAMETERS + offset, value);
+    }
+}
 
 fn engine(kind: &str) -> ExrStillEngine {
     let options: Options = serde_json::from_value(json!({
-        "engine": kind, "cfa": [0, 1, 1, 2],
+        "engine": kind, "cfa": [0, 1, 1, 2], "parameters": PARAMETERS,
         "registers": {"base": BASE, "size": 0x1000, "rules": [{"offset": 0, "set": 0x10001}],
             "triggers": [{"offset": 4, "mask": 15, "line": {"Core": {"core": 0, "line": 45}},
                 "delay_ticks": 100}]},
@@ -30,11 +37,33 @@ fn pack(samples: &[u16]) -> Vec<u8> {
         .collect()
 }
 
+/// A flat Bayer field of one linear color, `lines` of `pitch` samples.
+fn field(h: &mut TestHost, at: usize, pitch: usize, lines: usize, rgb: [u16; 3]) {
+    for y in 0..lines {
+        let line: Vec<u16> = (0..pitch).map(|x| rgb[(x & 1) + (y & 1)]).collect();
+        h.ram[at + y * pitch / 2 * 3..][..pitch / 2 * 3].copy_from_slice(&pack(&line));
+    }
+}
+
+fn unpack(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[a, b, c]| {
+            [
+                u16::from(a) | u16::from(b & 15) << 8,
+                u16::from(b >> 4) | u16::from(c) << 4,
+            ]
+        })
+        .collect()
+}
+
 #[test]
 fn raw_tiles_join_at_their_columns_and_skip_the_margin() {
     let (mut d, mut h) = (engine("raw"), TestHost::new());
     // 16 samples a line; the picture is 8 x 2 at column 4, row 1.
-    for y in 0..3u16 {
+    for y in 0..4u16 {
         let line: Vec<u16> = (0..16).map(|x| y * 256 + x).collect();
         h.ram[0x1000 + usize::from(y) * 24..][..24].copy_from_slice(&pack(&line));
     }
@@ -66,52 +95,140 @@ fn raw_tiles_join_at_their_columns_and_skip_the_margin() {
     assert_eq!(h.irqs.len(), 2);
 }
 
+/// The matrix the X100 2.11 firmware loads for a neutral scene.
+const MATRIX: [(u64, u32); 7] = [
+    (0x100, 0x10),
+    (0x118, 0x1ed2_050b),
+    (0x11c, 0x23),
+    (0x120, 0x0433_1fe9),
+    (0x124, 0x1fe4),
+    (0x128, 0x1f05_0019),
+    (0x12c, 0x4e2),
+];
+
 #[test]
-fn a_flat_bayer_color_comes_out_as_that_color() {
-    let (mut d, mut h) = (engine("color"), TestHost::new());
-    // Linear RAW: red full, green a half, blue empty.
-    for y in 0..8usize {
-        let line: Vec<u16> = (0..16)
-            .map(|x| match (y & 1, x & 1) {
-                (0, 0) => 4095,
-                (1, 1) => 0,
-                _ => 2048,
-            })
-            .collect();
-        h.ram[0x1000 + y * 24..][..24].copy_from_slice(&pack(&line));
+fn the_matrix_keeps_grays_and_mixes_colors_on_their_own_sites() {
+    for (input, output) in [
+        ([1000, 1000, 1000], [1000, 1000, 1000]),
+        // 1291, -302, 35; -23, 1075, -28; 25, -251, 1250 over 1024.
+        ([2000, 1000, 500], [2244, 991, 414]),
+    ] {
+        let (mut d, mut h) = (engine("raw"), TestHost::new());
+        load(&mut d, &mut h, &MATRIX);
+        field(&mut h, 0x1000, 16, 8, input);
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x3c, 0x1000),
+                (0x48, 0x2000),
+                (0x30, 16),
+                (0x38, 8 << 16),
+                (0x20, 8 << 16 | 4),
+                (0x2c, 4 << 16 | 2),
+                (4, 1),
+            ],
+        );
+        let line = unpack(&h.ram[0x2000..0x200c]);
+        assert_eq!(line, [output[0], output[1]].repeat(4));
+        let line = unpack(&h.ram[0x200c..0x2018]);
+        assert_eq!(line, [output[1], output[2]].repeat(4));
     }
-    run(
-        &mut d,
-        &mut h,
-        &[
-            (0x38, 0x1000),
-            (0x40, 0x4000),
-            (0x30, 16),
-            (0x34, 16 << 16),
-            (0x1c, 0),
-            (0x20, 16 << 16 | 8),
-            (0x2c, 0),
-            (4, 8),
-        ],
-    );
-    assert_eq!(h.ram[0x4000..0x4004], [255, 188, 255, 188]);
-    assert_eq!(h.ram[0x4010..0x4014], [188, 0, 188, 0]);
-    run(
-        &mut d,
-        &mut h,
-        &[
-            (0x38, 0x4000),
-            (0x40, 0x6000),
-            (0x34, 8 << 16),
-            (0x20, 8 << 16 | 4),
-            (0x2c, 3 << 16 | 2),
-            (4, 1),
-        ],
-    );
-    // sRGB (255, 188, 0) in full-range BT.601.
-    for pair in h.ram[0x6000..0x6040].as_chunks::<4>().0 {
-        assert_eq!(*pair, [187, 187, 23, 177]);
-    }
+}
+
+/// The gain and tone curve the X100 2.11 firmware loads at its defaults.
+const TONE: [(u64, u32); 27] = [
+    (0x100, 1),
+    (0x104, 0x0c0e_0600),
+    (0x108, 0x037e_037e),
+    (0x10c, 0x037e_037e),
+    (0x110, 0x0372_037e),
+    (0x114, 0x0356_036a),
+    (0x118, 0x0340_034e),
+    (0x11c, 0x0312_0324),
+    (0x120, 0x02dc_0300),
+    (0x124, 0x02c8_02d6),
+    (0x128, 0x022e_02a0),
+    (0x12c, 0x0200),
+    (0x130, 0x6555_4322),
+    (0x134, 6),
+    (0x138, 0x0259_0000),
+    (0x13c, 0x0495_0326),
+    (0x140, 0x0709_05da),
+    (0x144, 0x0a6f_082b),
+    (0x148, 0x0e6a_0c7f),
+    (0x14c, 0x157f_1241),
+    (0x150, 0x1dfe_1858),
+    (0x154, 0x2597_2212),
+    (0x158, 0x2bc5_290d),
+    (0x15c, 0x305f_2e0b),
+    (0x160, 0x33bb_321c),
+    (0x164, 0x390f_36de),
+    (0x168, 0x3cf2_3b05),
+];
+
+#[test]
+fn the_tone_curve_lifts_shadows_and_reaches_white() {
+    let level = |value: u16| {
+        let (mut d, mut h) = (engine("color"), TestHost::new());
+        load(&mut d, &mut h, &TONE);
+        load(&mut d, &mut h, &[(0x16c, 0x3fff_3ea5)]);
+        field(&mut h, 0x1000, 16, 6, [value; 3]);
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x38, 0x1000),
+                (0x40, 0x4000),
+                (0x30, 16),
+                (0x34, 8 << 16),
+                (0x20, 8 << 16 | 2),
+                (0x2c, 2 << 16 | 2),
+                (4, 8),
+            ],
+        );
+        assert!(h.ram[0x4000..0x4010].iter().all(|&v| v == h.ram[0x4000]));
+        h.ram[0x4000]
+    };
+    let levels = [0, 64, 276, 737, 2048, 4095].map(level);
+    assert_eq!((levels[0], levels[5]), (0, 255));
+    assert!(levels.windows(2).all(|w| w[0] < w[1]), "{levels:?}");
+    // 276 x 1.72 = 475, in the fourth segment (256..512): 0xe6a to 0x1858.
+    assert!((88..=93).contains(&levels[2]), "{levels:?}");
+}
+
+#[test]
+fn color_differences_follow_their_gains() {
+    let picture = |words: &[(u64, u32)]| {
+        let (mut d, mut h) = (engine("color"), TestHost::new());
+        load(&mut d, &mut h, words);
+        for y in 0..8usize {
+            for x in 0..16 {
+                h.ram[0x4000 + y * 16 + x] = [160, 100, 80][(x & 1) + (y & 1)];
+            }
+        }
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x38, 0x4000),
+                (0x40, 0x6000),
+                (0x30, 16),
+                (0x34, 8 << 16),
+                (0x20, 8 << 16 | 4),
+                (0x2c, 3 << 16 | 2),
+                (4, 1),
+            ],
+        );
+        let pairs = h.ram[0x6000..0x6040].as_chunks::<4>().0;
+        assert!(pairs.iter().all(|p| p == &pairs[0]));
+        pairs[0]
+    };
+    // Luma 116: differences 44 and -36.
+    assert_eq!(picture(&[]), [116, 116, 107, 159]);
+    // 1390 and 31, 1304 and 58 over 1024: 58 and -44, then 41 and -25.
+    let boosted = [(0x520, 1), (0x524, 0x001f_056e), (0x528, 0x003a_0518)];
+    assert_eq!(picture(&boosted), [116, 116, 103, 169]);
 }
 
 #[test]

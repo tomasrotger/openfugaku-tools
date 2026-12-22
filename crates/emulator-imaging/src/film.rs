@@ -16,7 +16,9 @@ const GROUPS: [(usize, usize); 8] = [
 fn signed(v: u32, bits: u32) -> i32 {
     (v << (32 - bits)) as i32 >> (32 - bits)
 }
-fn bezier(points: &[i64], widths: &[usize], x: usize) -> i64 {
+/// A piecewise cubic Bezier curve: segment `k` spans `widths[k]` inputs and has
+/// the control points `3k..=3k + 3`.
+pub fn bezier(points: &[i64], widths: &[usize], x: usize) -> i64 {
     let mut start = 0;
     for (k, &width) in widths.iter().enumerate() {
         if x < start + width {

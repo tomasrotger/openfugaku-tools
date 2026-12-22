@@ -128,11 +128,14 @@ fn exr_still_engine(builder: Builder<'_>, model: Model) -> Result<Built, String>
         return Err("constructor called for another model kind".into());
     };
     let options: crate::exr_still::Options = decode(options)?;
-    if windows.len() != 1
-        || windows[0].base != options.registers.base
-        || windows[0].size != options.registers.size
+    let declared: Vec<_> = windows.iter().map(|w| (w.base, w.size)).collect();
+    if declared
+        != [
+            (options.registers.base, options.registers.size),
+            (options.parameters, 0x1000),
+        ]
     {
-        return Err("EXR still engine requires exactly its register window".into());
+        return Err("EXR still engine requires its register and parameter pages".into());
     }
     Ok(Built::Device(Box::new(crate::ExrStillEngine::new(
         options,
