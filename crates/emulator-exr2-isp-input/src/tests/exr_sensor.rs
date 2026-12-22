@@ -237,11 +237,16 @@ fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
     }
     assert_eq!(h.ram[0x4000..0x4100], [0; 256]);
     write(&mut d, &mut h, BASE + 0x4a0, 0x1030_0000);
+    // The readout's own frame: 2948 lines of 2254 clocks, set just before.
+    write(&mut d, &mut h, BASE + 0x70, 11 << 16 | 2253);
+    write(&mut d, &mut h, BASE + 0x74, 1 << 16 | 2947);
     write(&mut d, &mut h, BASE + 4, 0x10001);
     advance(&mut d, &mut h, 499);
     assert_eq!(h.irqs, []);
     advance_from_checkpoint(&mut d, &mut h, 500);
     assert_eq!(h.irqs, [(0, 32)]);
+    // Not the 800,000 ticks of the frame before it.
+    assert_eq!(d.next_deadline(500), Some(2948 * 2254 * 4 / 9));
     let sample = |x: usize, y: usize| {
         let p = &h.ram[0x4000 + y * 24 + x / 2 * 3..][..3];
         if x & 1 == 0 {

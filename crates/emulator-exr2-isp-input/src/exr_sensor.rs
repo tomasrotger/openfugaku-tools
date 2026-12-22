@@ -14,7 +14,8 @@
 //! c each, gain = full / (full - c); the published gain is their mean.
 //! A still readout (`still`) starts when +0x04 bit 0 is set with +0x4a0 bit 28.
 //! It writes packed 12-bit Bayer samples to +0x4a4 with +0x4ac bytes a line and
-//! interrupts after a declared time.
+//! interrupts after a declared time. The frame it starts in lasts the length
+//! programmed by then, so no other frame replaces the exposed picture.
 //!
 //! The leaf shutter ends a still's exposure. Comparator 0 fires at the line in
 //! +0xa4 bits 13:0 once +0xa0 bit 16 has armed it, and the shutter is closed a
@@ -467,6 +468,8 @@ impl Device for ExrSensorControl {
                 } else if self.state.still[0] & STILL_ENABLE != 0 {
                     self.state.still_due =
                         self.options.still.map(|s| cx.now() + s.completion_ticks);
+                    // The firmware sets the readout's frame length just before.
+                    self.state.next_frame = Some(cx.now() + self.frame_ticks());
                 }
             }
             0x4a0 if size == 4 => self.state.still[0] = word,
