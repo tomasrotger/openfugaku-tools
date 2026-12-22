@@ -15,7 +15,8 @@
 //!
 //! - `raw`: a page shared with the statistics block holds the white balance:
 //!   +0x00 bit 24 enables it, +0x48 has red and green and +0x4c blue and green,
-//!   high half first, 256 for one. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
+//!   high half first, 256 for one. Bit 0 enables the black levels before it: one
+//!   half of +0x04 and +0x08 a Bayer site, low half first, in 14 bits. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
 //!   of signed 13-bit terms with 1024 for one.
 //! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
 //!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
@@ -118,6 +119,27 @@ impl ExrStillEngine {
 
     pub fn attach_white_balance(&mut self, page: ParameterHandle) {
         self.white_balance = Some(page);
+    }
+
+    /// Red, green and blue black levels in 12 bits.
+    fn black(&self) -> Result<[i32; 3], String> {
+        let Some(page) = &self.white_balance else {
+            return Ok([0; 3]);
+        };
+        let page = page.lock().map_err(|_| "white balance page poisoned")?;
+        if page.words[0] & 1 == 0 {
+            return Ok([0; 3]);
+        }
+        let (mut sums, mut counts) = ([0; 3], [0; 3]);
+        for site in 0..4 {
+            let level = page.words[1 + site / 2] >> (site % 2 * 16) & 0x1fff;
+            let color = self.color(site % 2, site / 2);
+            sums[color] += level as i32;
+            counts[color] += 4;
+        }
+        Ok(std::array::from_fn(|c| {
+            (sums[c] + counts[c] / 2) / counts[c].max(1)
+        }))
     }
 
     /// Red, green and blue gains, 256 for one.
@@ -256,7 +278,7 @@ impl ExrStillEngine {
                 [words[0], words[0] >> 16, words[1]].map(signed13)
             })
         };
-        let gains = self.white_balance()?;
+        let (black, gains) = (self.black()?, self.white_balance()?);
         let mut samples = vec![0u16; width];
         self.each_line(
             cx,
@@ -267,7 +289,7 @@ impl ExrStillEngine {
                 for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
                     let terms = matrix[self.color(from[0] + column, from[1] + row)];
                     let sum: i32 = (0..3)
-                        .map(|c| terms[c] * ((rgb[c] * gains[c] + 128) >> 8))
+                        .map(|c| terms[c] * (((rgb[c] - black[c]) * gains[c] + 128) >> 8))
                         .sum();
                     *sample = ((sum + 512) >> 10).clamp(0, 4095) as u16;
                 }

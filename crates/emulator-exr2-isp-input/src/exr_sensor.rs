@@ -73,6 +73,9 @@ pub struct Still {
     pub height: usize,
     /// Color (0 red, 1 green, 2 blue) of the first 2 x 2 samples.
     pub cfa: [u8; 4],
+    /// Level of a sample without light.
+    #[serde(default)]
+    pub black: u16,
     pub completion_ticks: u64,
     pub line: InterruptLine,
     /// From the comparator to a closed leaf shutter.
@@ -315,12 +318,13 @@ impl ExrSensorControl {
         for y in 0..still.height {
             let at = |x: usize| {
                 let color = usize::from(still.cfa[(y & 1) * 2 + (x & 1)]);
-                match &offsets {
+                let light = match &offsets {
                     Some(offsets) => {
                         offsets.sample(offsets.rows[y], offsets.columns[x])[color] >> 2
                     }
                     None => exposed.sample(x, y, grid)[color] >> 2,
-                }
+                };
+                (light + still.black).min(4095)
             };
             for (pair, out) in bytes.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let (a, b) = (at(pair * 2), at(pair * 2 + 1));

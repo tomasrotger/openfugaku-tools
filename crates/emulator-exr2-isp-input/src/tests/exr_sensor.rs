@@ -218,7 +218,7 @@ fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
         "pixel_clock_hz": 54_000_000, "ticks_per_second": 24_000_000, "idle_frame_ticks": 800_000,
         "sync": [],
         "sensor": {"address": 2, "shutter": 8, "gains": [0x1d, 0x1f, 0x21, 0x23], "gain_full": 4095},
-        "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "completion_ticks": 500, "closing_delay_seconds": 0.002,
+        "still": {"width": 12, "height": 8, "cfa": [0, 1, 1, 2], "black": 256, "completion_ticks": 500, "closing_delay_seconds": 0.002,
                   "line": {"Core": {"core": 0, "line": 32}}},
     }))
     .unwrap();
@@ -266,6 +266,7 @@ fn a_still_readout_writes_the_scene_as_packed_bayer_samples() {
     ] {
         assert_eq!(sample(x, y) > 1000, lit, "{x},{y} = {}", sample(x, y));
     }
+    assert_eq!(sample(2, 7), 256);
 }
 
 /// The lines the X100 2.11 firmware programs for four requested times: frame

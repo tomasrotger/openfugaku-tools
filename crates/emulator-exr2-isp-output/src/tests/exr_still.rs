@@ -168,6 +168,43 @@ fn white_balance_turns_a_tinted_gray_neutral_when_enabled() {
     assert_eq!(develop(0x1103_0001), [1000, 1000, 1001]);
 }
 
+#[test]
+fn black_is_subtracted_before_the_white_balance_when_enabled() {
+    let develop = |enable: u32| {
+        let (mut d, mut h) = (engine("raw"), TestHost::new());
+        let page = fujimod_emulator_imaging::exr2_isp::parameters::ParameterHandle::default();
+        d.attach_white_balance(page.clone());
+        for (offset, value) in [
+            (0, enable),
+            (4, 0x0400_0400),
+            (8, 0x0400_0400),
+            (0x48, 0x0200_0100),
+            (0x4c, 0x0200_0100),
+        ] {
+            page.lock().unwrap().words[offset / 4] = value;
+        }
+        field(&mut h, 0x1000, 16, 8, [456, 656, 456]);
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x3c, 0x1000),
+                (0x48, 0x2000),
+                (0x30, 16),
+                (0x38, 8 << 16),
+                (0x20, 8 << 16 | 4),
+                (0x2c, 4 << 16 | 2),
+                (4, 1),
+            ],
+        );
+        let lines = unpack(&h.ram[0x2000..0x2018]);
+        [lines[0], lines[1], lines[9]]
+    };
+    assert_eq!(develop(0x1000_0000), [456, 656, 456]);
+    assert_eq!(develop(0x1000_0001), [200, 400, 200]);
+    assert_eq!(develop(0x1100_0001), [400, 400, 400]);
+}
+
 /// The gain and tone curve the X100 2.11 firmware loads at its defaults.
 const TONE: [(u64, u32); 27] = [
     (0x100, 1),
