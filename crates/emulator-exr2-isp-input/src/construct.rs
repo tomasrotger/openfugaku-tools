@@ -231,6 +231,7 @@ fn exr_sensor_control(builder: Builder<'_>, model: Model) -> Result<Built, Strin
         options,
         exposure,
         edges,
+        images,
     } = model
     else {
         return Err("constructor called for another model kind".into());
@@ -245,6 +246,9 @@ fn exr_sensor_control(builder: Builder<'_>, model: Model) -> Result<Built, Strin
     let wiring = crate::exr_sensor::Wiring {
         exposure: fujimod_emulator_exr2_images::image_wire!(resources, id, exposure, Exposure),
         edges: fujimod_emulator_exr2_images::image_wire!(resources, id, edges, PhaseEdges),
+        images: images
+            .map(|name| fujimod_emulator_exr2_images::image_input(resources, &name, id))
+            .transpose()?,
     };
     Ok(Built::Device(Box::new(crate::ExrSensorControl::new(
         options, wiring,

@@ -12,7 +12,10 @@
 //! (16 bits, low byte first) and reads it at the end of the frame, so exposure
 //! = (frame lines - shutter) x line time. Its four gain registers hold a code
 //! c each, gain = full / (full - c); the published gain is their mean.
-//! Declared, not measured: registers apply to the frame after the one in
+//! A still readout (`still`) starts when +0x04 bit 0 is set with +0x4a0 bit 28.
+//! It writes packed 12-bit Bayer samples to +0x4a4 with +0x4ac bytes a line and
+//! interrupts after a declared time. Its size is an option: the window
+//! registers are not identified. Declared, not measured: registers apply to the frame after the one in
 //! which they are written, the interrupts' places in the frame, and the frame
 //! length until the firmware sets one. Other sensor registers are stored.
 use fujimod_emulator_devices::bus::InterruptLine;
@@ -20,13 +23,15 @@ use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::exr::register_stub::{self, RegisterStub};
 use fujimod_emulator_devices::{Cx, Device};
 use fujimod_emulator_imaging::exposure::{Exposure, ExposureHandle};
-use fujimod_emulator_imaging::scene::{FrameEdge, FramePhases};
+use fujimod_emulator_imaging::scene::frames::Pixels;
+use fujimod_emulator_imaging::scene::{FrameEdge, FramePhases, ImageFrames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const NAME: &str = "exr-sensor-control";
 const TRANSFER: u32 = 0x8010_1000;
+const STILL_ENABLE: u32 = 1 << 28;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +54,17 @@ pub struct SensorRegisters {
     pub gain_full: u16,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Still {
+    pub width: usize,
+    pub height: usize,
+    /// Color (0 red, 1 green, 2 blue) of the first 2 x 2 samples.
+    pub cfa: [u8; 4],
+    pub completion_ticks: u64,
+    pub line: InterruptLine,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
@@ -60,11 +76,14 @@ pub struct Options {
     pub idle_frame_ticks: u64,
     pub sync: Vec<Sync>,
     pub sensor: SensorRegisters,
+    #[serde(default)]
+    pub still: Option<Still>,
 }
 
 pub struct Wiring {
     pub exposure: ExposureHandle,
     pub edges: FramePhases,
+    pub images: Option<ImageFrames>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -83,6 +102,11 @@ struct State {
     next_frame: Option<u64>,
     /// Interrupts of the running frame: (tick, index in `sync`).
     interrupts: Vec<(u64, usize)>,
+    /// +0x4a0, +0x4a4 and +0x4ac.
+    #[serde(default)]
+    still: [u32; 3],
+    #[serde(default)]
+    still_due: Option<u64>,
 }
 
 pub struct ExrSensorControl {
@@ -102,6 +126,16 @@ impl ExrSensorControl {
             || options.sync.iter().any(|s| s.per_mille >= 1000)
         {
             return Err("EXR sensor control requires positive clocks and places in a frame".into());
+        }
+        if options.still.is_some_and(|s| {
+            s.width == 0
+                || s.width & 1 != 0
+                || s.height == 0
+                || s.completion_ticks == 0
+                || s.cfa.iter().any(|&c| c > 2)
+        }) || options.still.is_some() != wiring.images.is_some()
+        {
+            return Err("EXR still readout requires its size, colors and scene input".into());
         }
         if !options.registers.irqs.is_empty() || options.registers.size < 0x330 {
             return Err("EXR sensor control owns its page's frame interrupts".into());
@@ -175,6 +209,51 @@ impl ExrSensorControl {
         Ok(())
     }
 
+    /// Write the scene's current exposure as packed 12-bit Bayer samples.
+    fn read_still(&self, cx: &mut Cx<'_>, still: Still) -> Result<(), String> {
+        let [_, address, pitch] = self.state.still;
+        let line = still.width / 2 * 3;
+        if (pitch as usize) < line {
+            return Err("EXR still readout pitch is shorter than its line".into());
+        }
+        let images = self
+            .wiring
+            .images
+            .as_ref()
+            .ok_or("EXR still readout has no scene input")?;
+        let image = images.0.lock().map_err(|_| "still image source poisoned")?;
+        let physical = match &image.pixels {
+            Pixels::Sensor(frame) => {
+                fujimod_emulator_image_formation::radiometric::Image::of(frame)?
+            }
+            Pixels::Packed(_) => {
+                return Err("EXR still readout requires a sensor scene".into());
+            }
+        };
+        drop(image);
+        let grid = [still.width, still.height];
+        let window = [0, 0, still.width, still.height];
+        let exposed = physical.measurement_windows(grid, &[window])?;
+        let offsets = exposed.sample_offsets(grid, window, 1);
+        let mut bytes = vec![0; line];
+        for y in 0..still.height {
+            let at = |x: usize| {
+                let color = usize::from(still.cfa[(y & 1) * 2 + (x & 1)]);
+                match &offsets {
+                    Some(offsets) => offsets.sample(y, x)[color] >> 2,
+                    None => exposed.sample(x, y, grid)[color] >> 2,
+                }
+            };
+            for (pair, out) in bytes.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let (a, b) = (at(pair * 2), at(pair * 2 + 1));
+                *out = [a as u8, (a >> 8) as u8 | (b as u8) << 4, (b >> 4) as u8];
+            }
+            let to = u64::from(address & 0x0fff_ffff) + y as u64 * u64::from(pitch);
+            cx.ram_write(to, &bytes)?;
+        }
+        Ok(())
+    }
+
     fn start_frame(&mut self, tick: u64) -> Result<(), String> {
         let selected = self.exposure();
         let taken = std::mem::replace(&mut self.state.exposing, selected);
@@ -205,6 +284,18 @@ impl ExrSensorControl {
 
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<(), String> {
         let now = cx.now();
+        if let Some(still) = self
+            .options
+            .still
+            .filter(|_| self.state.still_due.is_some_and(|due| due <= now))
+        {
+            self.state.still_due = None;
+            self.read_still(cx, still)?;
+            match still.line {
+                InterruptLine::Core { core, line } => cx.raise_irq(core, line)?,
+                InterruptLine::Shared(line) => cx.set_irq(line, true),
+            }
+        }
         let due = *self
             .state
             .next_frame
@@ -283,6 +374,17 @@ impl Device for ExrSensorControl {
         self.registers.write(cx, address, size, value);
         let word = value as u32;
         match address.wrapping_sub(self.base) {
+            0x04 if size == 4 && self.options.still.is_some() => {
+                if word & 1 == 0 {
+                    self.state.still_due = None;
+                } else if self.state.still[0] & STILL_ENABLE != 0 {
+                    self.state.still_due =
+                        self.options.still.map(|s| cx.now() + s.completion_ticks);
+                }
+            }
+            0x4a0 if size == 4 => self.state.still[0] = word,
+            0x4a4 if size == 4 => self.state.still[1] = word,
+            0x4ac if size == 4 => self.state.still[2] = word,
             0x70 if size == 4 => self.state.line = word,
             0x74 if size == 4 => self.state.frame = word,
             0x7c if size == 4 && word & 1 != 0 => {
@@ -309,6 +411,7 @@ impl Device for ExrSensorControl {
             .iter()
             .map(|&(tick, _)| tick)
             .chain(self.registers.next_deadline(now))
+            .chain(self.state.still_due)
             .chain([frame])
             .min()
     }

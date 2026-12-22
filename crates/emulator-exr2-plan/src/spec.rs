@@ -285,6 +285,9 @@ pub enum Model {
         options: serde_json::Value,
         exposure: String,
         edges: String,
+        /// The scene input a still readout samples.
+        #[serde(default)]
+        images: Option<String>,
     },
     DisplayTiming {
         options: serde_json::Value,
@@ -562,6 +565,10 @@ pub enum Model {
         options: serde_json::Value,
         irq: fujimod_emulator_devices::exr2::irq_routes::Irq,
     },
+    /// One EXR still image engine; options name which and carry its register stand-in.
+    ExrStillEngine {
+        options: serde_json::Value,
+    },
     /// EXR Pro JPEG codec page and its DMA page; options carry both bases and both interrupts.
     ExrProJpeg {
         options: serde_json::Value,
@@ -654,6 +661,7 @@ impl Model {
             Model::StillProcessor { .. } => "still-processor",
             Model::Scaler { .. } => "scaler",
             Model::ExrResizer { .. } => "exr-resizer",
+            Model::ExrStillEngine { .. } => "exr-still-engine",
             Model::Warp { .. } => "warp",
             Model::AvcCodec { .. } => "avc-codec",
             Model::ImageTransfer { .. } => "image-transfer",

@@ -21,6 +21,7 @@ fn device() -> (ExrSensorControl, ExposureHandle, FramePhases) {
     let wiring = Wiring {
         exposure: exposure.clone(),
         edges: edges.clone(),
+        images: None,
     };
     (
         ExrSensorControl::new(options, wiring).unwrap(),

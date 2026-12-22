@@ -12,6 +12,7 @@ pub fn register(constructors: &mut Constructors) {
     constructors.add("still-processor", still_processor);
     constructors.add("scaler", scaler);
     constructors.add("exr-resizer", exr_resizer);
+    constructors.add("exr-still-engine", exr_still_engine);
     constructors.add("warp", warp);
     constructors.add("avc-codec", avc_codec);
     constructors.add("image-transfer", image_transfer);
@@ -118,6 +119,23 @@ fn exr_resizer(builder: Builder<'_>, model: Model) -> Result<Built, String> {
     Ok(Built::Device(Box::new(crate::ExrResizer::new(
         options,
         route(irq)?,
+    )?)))
+}
+
+fn exr_still_engine(builder: Builder<'_>, model: Model) -> Result<Built, String> {
+    let Builder { windows, .. } = builder;
+    let Model::ExrStillEngine { options } = model else {
+        return Err("constructor called for another model kind".into());
+    };
+    let options: crate::exr_still::Options = decode(options)?;
+    if windows.len() != 1
+        || windows[0].base != options.registers.base
+        || windows[0].size != options.registers.size
+    {
+        return Err("EXR still engine requires exactly its register window".into());
+    }
+    Ok(Built::Device(Box::new(crate::ExrStillEngine::new(
+        options,
     )?)))
 }
 

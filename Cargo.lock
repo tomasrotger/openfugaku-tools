@@ -2955,6 +2955,7 @@ dependencies = [
  "fujimod-emulator-image-processing",
  "fujimod-emulator-imaging",
  "fujimod-workspace-hack",
+ "libm",
  "openh264",
  "serde",
  "serde_json",
