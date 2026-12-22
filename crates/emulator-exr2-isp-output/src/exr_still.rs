@@ -32,8 +32,8 @@
 //! Inferred: the gain curve's segment widths, a neutral color gain in the five
 //! luma bands, and the intermediate forms: finished colors stay on their Bayer
 //! sites, in 12 bits after `raw` and 8 after start bit 3. Missing colors are
-//! nearest-neighbor averages. Noise reduction and
-//! the sharpening kernel (+0x504..+0x51c) are not modeled. Data moves when a
+//! nearest-neighbor averages. The picture's luminance also gets the detail of
+//! [`Detail`]. Noise reduction is not modeled. Data moves when a
 //! job starts; completion and every other start belong to the declared register
 //! stand-in.
 use fujimod_emulator_devices::checkpoint::Checkpoint;
@@ -96,6 +96,121 @@ fn unpack12(bytes: &[u8]) -> impl Iterator<Item = u16> {
             u16::from(b >> 4) | u16::from(c) << 4,
         ]
     })
+}
+
+/// What the finished picture's luminance has beyond the average of its colors.
+/// +0x500 bit 0 enables a symmetric 9 x 9 filter of 14 terms at +0x504 that takes
+/// luminance from the Bayer samples, 1024 for one. A 1-2-1 smoothing follows it.
+/// +0x700 bit 0 adds a symmetric 7 x 7 sharpening filter of 7 terms at +0x704,
+/// 256 for one: less a threshold (+0x71c, in eighths), times +0x72c in 1/32,
+/// within the limits at +0x720 (brighter, then darker, in quarters).
+///
+/// The smoothing, the order of the terms and the units are inferred. With the
+/// X100 2.11 firmware's values they fit a real X100's RAW to its JPEG: over 108
+/// areas the error of the detail falls from 1.5 to 1.1 of 255. The gain by
+/// luminance at +0x560 and the thresholds of brighter bands are not applied.
+struct Detail {
+    luminance: [[i32; 9]; 9],
+    sharpening: Option<Sharpening>,
+}
+
+struct Sharpening {
+    filter: [[i32; 7]; 7],
+    threshold: i32,
+    gain: i32,
+    limits: [i32; 2],
+}
+
+/// Spread terms in the order (0,0), (1,0), (1,1), (2,0) ... over a square.
+fn symmetric<const N: usize>(terms: &[i32]) -> [[i32; N]; N] {
+    let center = N / 2;
+    std::array::from_fn(|y| {
+        std::array::from_fn(|x| {
+            let (a, b) = (y.abs_diff(center), x.abs_diff(center));
+            let (far, near) = (a.max(b), a.min(b));
+            terms.get(far * (far + 1) / 2 + near).copied().unwrap_or(0)
+        })
+    })
+}
+
+impl Detail {
+    /// Samples the filters need on every side: 4, 1 and 3.
+    const MARGIN: usize = 8;
+
+    fn new(word: impl Fn(usize) -> u32) -> Option<Self> {
+        if word(0x500) & 1 == 0 {
+            return None;
+        }
+        let terms = |base: usize, count: usize, bits: u32| -> Vec<i32> {
+            (0..count)
+                .map(|i| {
+                    let term = word(base + i / 2 * 4) >> (i % 2 * 16);
+                    ((term << (32 - bits)) as i32) >> (32 - bits)
+                })
+                .collect()
+        };
+        Some(Self {
+            luminance: symmetric(&terms(0x504, 14, 11)),
+            sharpening: (word(0x700) & 1 != 0).then(|| Sharpening {
+                filter: symmetric(&terms(0x704, 7, 10)),
+                threshold: (word(0x71c) & 0xff) as i32,
+                gain: (word(0x72c) & 0xff) as i32,
+                limits: [word(0x720), word(0x720) >> 8].map(|v| (v & 0xff) as i32),
+            }),
+        })
+    }
+
+    /// The luminance to add at each sample inside the margin of a mosaic.
+    fn apply(&self, mosaic: &[u8], [width, height]: [usize; 2]) -> Vec<i16> {
+        fn filter<const N: usize, T: Copy + Into<i32>>(
+            image: &[T],
+            width: usize,
+            at: usize,
+            terms: &[[i32; N]; N],
+        ) -> i32 {
+            let first = at - (width + 1) * (N / 2);
+            terms
+                .iter()
+                .enumerate()
+                .map(|(y, line)| {
+                    let row = &image[first + y * width..][..N];
+                    line.iter()
+                        .zip(row)
+                        .map(|(&term, &v)| term * v.into())
+                        .sum::<i32>()
+                })
+                .sum()
+        }
+        const SMOOTH: [[i32; 3]; 3] = [[1, 2, 1], [2, 4, 2], [1, 2, 1]];
+        // Both in 1/16 of a level.
+        let mut luminance = vec![0i16; mosaic.len()];
+        for y in 4..height - 4 {
+            for at in y * width + 4..(y + 1) * width - 4 {
+                luminance[at] = ((filter(mosaic, width, at, &self.luminance) + 32) >> 6) as i16;
+            }
+        }
+        let mut smooth = vec![0i16; mosaic.len()];
+        for y in 5..height - 5 {
+            for at in y * width + 5..(y + 1) * width - 5 {
+                smooth[at] = ((filter(&luminance, width, at, &SMOOTH) + 8) >> 4) as i16;
+            }
+        }
+        let inside = Self::MARGIN..width - Self::MARGIN;
+        let mut out = Vec::with_capacity(inside.len() * (height - 2 * Self::MARGIN));
+        for y in Self::MARGIN..height - Self::MARGIN {
+            for at in y * width + inside.start..y * width + inside.end {
+                let mut sum = i32::from(smooth[at]) - filter(mosaic, width, at, &SMOOTH);
+                if let Some(s) = &self.sharpening {
+                    let edge = filter(&smooth, width, at, &s.filter) >> 8;
+                    let kept = edge.signum() * (edge.abs() - s.threshold * 2).max(0);
+                    let [brighter, darker] = s.limits;
+                    sum += ((kept * s.gain) >> 5).clamp(-darker * 4, brighter * 4);
+                }
+                out.push(((sum + 8) >> 4) as i16);
+            }
+        }
+        out
+    }
 }
 
 /// The radial gain at the shared page's +0x24: the center, high half across.
@@ -479,6 +594,24 @@ impl ExrStillEngine {
             let (cr, cb) = (self.parameter(0x524), self.parameter(0x528));
             [cr, cr >> 16, cb, cb >> 16].map(signed13)
         };
+        let detail = Detail::new(|offset| self.parameter(offset))
+            .map(|detail| {
+                let size = [width, height].map(|v| v + 2 * Detail::MARGIN);
+                let corner = from.map(|v| v.checked_sub(Detail::MARGIN));
+                let [Some(left), Some(top)] = corner else {
+                    return Err("EXR color job has no margin for its detail filters".to_string());
+                };
+                if left + size[0] > input {
+                    return Err("EXR color job's detail filters leave its line".into());
+                }
+                let mut mosaic = vec![0; size[0] * size[1]];
+                for (row, line) in mosaic.chunks_exact_mut(size[0]).enumerate() {
+                    let at = (top + row) * input + left;
+                    cx.ram_read(self.address(0x38) + at as u64, line)?;
+                }
+                Ok(detail.apply(&mosaic, size))
+            })
+            .transpose()?;
         let mut picture = vec![0; width * 2];
         self.each_line(
             cx,
@@ -495,11 +628,12 @@ impl ExrStillEngine {
                 Ok(())
             },
             |cx, row, colors| {
-                for (pair, out) in colors
+                for (index, (pair, out)) in colors
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .zip(picture.as_chunks_mut::<4>().0)
+                    .enumerate()
                 {
                     let [a, b] = pair.map(|[r, g, b]| {
                         let luma = (306 * r + 601 * g + 117 * b + 512) >> 10;
@@ -515,7 +649,18 @@ impl ExrStillEngine {
                         ]
                     });
                     let chroma = |c: usize| (128 + ((a[c] + b[c]) >> 1)).clamp(0, 255) as u8;
-                    *out = [a[0] as u8, b[0] as u8, chroma(1), chroma(2)];
+                    let luma = |own: i32, column: usize| {
+                        let extra = detail
+                            .as_ref()
+                            .map_or(0, |detail| i32::from(detail[row * width + column]));
+                        (own + extra).clamp(0, 255) as u8
+                    };
+                    *out = [
+                        luma(a[0], index * 2),
+                        luma(b[0], index * 2 + 1),
+                        chroma(1),
+                        chroma(2),
+                    ];
                 }
                 let at = ((y + row) * output + x) * 2;
                 cx.ram_write(self.address(0x40) + at as u64, &picture)

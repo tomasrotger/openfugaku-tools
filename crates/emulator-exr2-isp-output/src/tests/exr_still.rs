@@ -393,6 +393,63 @@ fn color_differences_follow_their_gains() {
     assert_eq!(picture(&boosted), [116, 116, 103, 169]);
 }
 
+/// The filters the X100 2.11 firmware loads at ISO 200, across an edge from 80
+/// to 180. The bright side stops at 45 quarters of a level, the dark side goes on.
+#[test]
+fn detail_filters_sharpen_an_edge_and_hold_back_its_bright_side() {
+    let line = |words: &[(u64, u32)]| {
+        let (mut d, mut h) = (engine("color"), TestHost::new());
+        load(&mut d, &mut h, words);
+        for y in 0..24usize {
+            for x in 0..48 {
+                h.ram[0x4000 + y * 48 + x] = if x < 24 { 80 } else { 180 };
+            }
+        }
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x38, 0x4000),
+                (0x40, 0x6000),
+                (0x30, 48),
+                (0x34, 32 << 16),
+                (0x20, 28 << 16 | 4),
+                (0x2c, 10 << 16 | 9),
+                (4, 1),
+            ],
+        );
+        // Two luminances lead each group of four bytes.
+        [18, 21, 22, 25, 26, 29].map(|x| h.ram[0x6000 + (x - 10) / 2 * 4 + (x & 1)])
+    };
+    let filter = [
+        (0x500, 0x0111_1111),
+        (0x504, 0x0094_0298),
+        (0x508, 0x0799_0021),
+        (0x50c, 0x0010_07e9),
+        (0x510, 0x000c_0037),
+        (0x514, 0x0005_07f7),
+        (0x518, 0x07fc_07ed),
+        (0x51c, 0x07fe_0003),
+    ];
+    let mut both = filter.to_vec();
+    both.extend([
+        (0x700, 0x101),
+        (0x704, 0x000e_0100),
+        (0x708, 0x03f0_03c5),
+        (0x70c, 0x0011_03f5),
+        (0x710, 2),
+        (0x718, 0x0096_6432),
+        (0x71c, 0x0404_0404),
+        (0x720, 0x7d2d),
+        (0x72c, 0x2a),
+    ]);
+    assert_eq!(line(&[]), [80, 80, 80, 180, 180, 180]);
+    // The filter's terms sum to 1020 of 1024.
+    assert_eq!(line(&filter), [80, 79, 79, 180, 180, 179]);
+    // 17 darker, but only 11 brighter.
+    assert_eq!(line(&both), [80, 79, 62, 191, 180, 179]);
+}
+
 #[test]
 fn a_tile_past_its_line_refuses() {
     let (mut d, mut h) = (engine("raw"), TestHost::new());
