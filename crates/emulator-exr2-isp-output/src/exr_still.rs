@@ -107,8 +107,8 @@ fn unpack12(bytes: &[u8]) -> impl Iterator<Item = u16> {
 ///
 /// The smoothing, the order of the terms and the units are inferred. With the
 /// X100 2.11 firmware's values they fit a real X100's RAW to its JPEG: over 108
-/// areas the error of the detail falls from 1.5 to 1.1 of 255. The gain by
-/// luminance at +0x560 and the thresholds of brighter bands are not applied.
+/// areas the error of the detail falls from 1.5 to 1.1 of 255. The thresholds of
+/// brighter bands are not applied.
 struct Detail {
     luminance: [[i32; 9]; 9],
     sharpening: Option<Sharpening>,
@@ -594,6 +594,7 @@ impl ExrStillEngine {
             let (cr, cb) = (self.parameter(0x524), self.parameter(0x528));
             [cr, cr >> 16, cb, cb >> 16].map(signed13)
         };
+        let color_gain = self.color_gain();
         let detail = Detail::new(|offset| self.parameter(offset))
             .map(|detail| {
                 let size = [width, height].map(|v| v + 2 * Detail::MARGIN);
@@ -640,7 +641,7 @@ impl ExrStillEngine {
                         let (red, blue) = (r - luma, b - luma);
                         let difference = |own: i32, cross: i32, scale: i32| {
                             let sum = (own + cross) >> 10;
-                            (sum * scale) >> 10
+                            (sum * scale * color_gain[luma.clamp(0, 255) as usize]) >> 18
                         };
                         [
                             luma,
@@ -666,6 +667,24 @@ impl ExrStillEngine {
                 cx.ram_write(self.address(0x40) + at as u64, &picture)
             },
         )
+    }
+
+    /// The gain of the color differences for each luminance, 256 for one: five
+    /// lines that meet at the four bytes of +0x560. Each word from +0x564 has its
+    /// offset in the high half and its slope, over 256, in the low half. That the
+    /// lines belong to the color is inferred from a real X100's JPEG, whose
+    /// colors fade in the shadows and highlights as they do.
+    pub(crate) fn color_gain(&self) -> [i32; 256] {
+        let bounds = self.parameter(0x560).to_le_bytes();
+        if self.parameter(0x520) & 1 == 0 || bounds == [0; 4] {
+            return [256; 256];
+        }
+        std::array::from_fn(|luma| {
+            let line = bounds.iter().filter(|&&b| luma >= usize::from(b)).count();
+            let word = self.parameter(0x564 + line * 4);
+            let slope = ((word << 21) as i32) >> 21;
+            ((word >> 16 & 0x7ff) as i32 + ((slope * luma as i32) >> 8)).max(0)
+        })
     }
 
     /// The parameter word an access names. Others fall to the engine's page.

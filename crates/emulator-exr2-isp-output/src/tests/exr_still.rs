@@ -391,6 +391,25 @@ fn color_differences_follow_their_gains() {
     // 1390 and 31, 1304 and 58 over 1024: 58 and -44, then 41 and -25.
     let boosted = [(0x520, 1), (0x524, 0x001f_056e), (0x528, 0x003a_0518)];
     assert_eq!(picture(&boosted), [116, 116, 103, 169]);
+    // The X100 2.11 firmware's lines: 224 + 64 * 116 / 256 = 253 of 256 here.
+    let curve = [
+        (0x560, 0xe6c0_8040),
+        (0x564, 0x00d0_0080),
+        (0x568, 0x00e0_0040),
+        (0x56c, 0x0100_0000),
+        (0x570, 0x0130_07c0),
+        (0x574, 0x01dc_0700),
+    ];
+    let mut faded = boosted.to_vec();
+    faded.extend(curve);
+    assert_eq!(picture(&faded), [116, 116, 103, 168]);
+    let (mut d, mut h) = (engine("color"), TestHost::new());
+    load(&mut d, &mut h, &faded);
+    let gain = d.color_gain();
+    assert_eq!(
+        [0, 63, 64, 127, 128, 191, 192, 229, 230, 255].map(|v| gain[v]),
+        [208, 239, 240, 255, 256, 256, 256, 246, 246, 221]
+    );
 }
 
 /// The filters the X100 2.11 firmware loads at ISO 200, across an edge from 80
