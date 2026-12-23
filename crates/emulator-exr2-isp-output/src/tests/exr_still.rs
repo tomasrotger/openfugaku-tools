@@ -176,8 +176,9 @@ fn black_is_subtracted_before_the_white_balance_when_enabled() {
         d.attach_white_balance(page.clone());
         for (offset, value) in [
             (0, enable),
-            (4, 0x0400_0400),
-            (8, 0x0400_0400),
+            // Red and green, then blue and green.
+            (4, 0x03e8_0400),
+            (8, 0x03e8_0420),
             (0x48, 0x0200_0100),
             (0x4c, 0x0200_0100),
         ] {
@@ -201,8 +202,8 @@ fn black_is_subtracted_before_the_white_balance_when_enabled() {
         [lines[0], lines[1], lines[9]]
     };
     assert_eq!(develop(0x1000_0000), [456, 656, 456]);
-    assert_eq!(develop(0x1000_0001), [200, 400, 200]);
-    assert_eq!(develop(0x1100_0001), [400, 400, 400]);
+    assert_eq!(develop(0x1000_0001), [200, 406, 192]);
+    assert_eq!(develop(0x1100_0001), [400, 406, 384]);
 }
 
 /// The correction the X100 2.11 firmware loads for a still at F2. A real
@@ -246,7 +247,7 @@ fn lens_shading_grows_with_the_distance_from_the_programmed_center() {
     assert_eq!(develop(4, 0x1001_0000), 1000);
     assert_eq!(develop(4 + 2432, 0x1000_0000), 1000);
     let seen = [1152, 1664, 2432].map(|distance| develop(4 + distance, 0x1001_0000));
-    assert_eq!(seen, [1051, 1129, 1380]);
+    assert_eq!(seen, [1052, 1130, 1381]);
 }
 
 /// The scales the X100 2.11 firmware loads, with red up and blue down away from

@@ -15,11 +15,11 @@
 //!
 //! - `raw`: a page shared with the statistics block holds the white balance:
 //!   +0x00 bit 24 enables it, +0x48 has red and green and +0x4c blue and green,
-//!   high half first, 256 for one. Bit 0 enables the black levels before it: one
-//!   half of +0x04 and +0x08 a Bayer site, low half first, in 14 bits. Bit 16
-//!   enables the lens shading correction between them and bit 17 its color map,
-//!   see [`Shading`]. Its own page's +0x100 bit 4 enables the color matrix in +0x118..+0x12c, three rows
-//!   of signed 13-bit terms with 1024 for one.
+//!   high half first, 256 for one. Bit 0 enables the black levels before it, in
+//!   14 bits: red and green at +0x04, blue and green at +0x08, low half first.
+//!   Bit 16 enables the lens shading correction between them and bit 17 its color map,
+//!   see [`Shading`]. Its own page's +0x100 bit 4 enables the color matrix in
+//!   +0x118..+0x12c, three rows of signed 13-bit terms with 1024 for one.
 //! - `color`, start bit 3: +0x100 bit 0 enables a gain that depends on luminance
 //!   and the tone curve. +0x104 holds the luminance weights (red in bits 15:8,
 //!   then green and blue, 32 in all) and +0x108..+0x12c the gain's 19 control
@@ -331,7 +331,7 @@ impl ExrStillEngine {
         self.white_balance = Some(page);
     }
 
-    /// Red, green and blue black levels in 12 bits.
+    /// Red, green and blue black levels in 14 bits.
     fn black(&self) -> Result<[i32; 3], String> {
         let Some(page) = &self.white_balance else {
             return Ok([0; 3]);
@@ -340,16 +340,14 @@ impl ExrStillEngine {
         if page.words[0] & 1 == 0 {
             return Ok([0; 3]);
         }
-        let (mut sums, mut counts) = ([0; 3], [0; 3]);
-        for site in 0..4 {
-            let level = page.words[1 + site / 2] >> (site % 2 * 16) & 0x1fff;
-            let color = self.color(site % 2, site / 2);
-            sums[color] += level as i32;
-            counts[color] += 4;
-        }
-        Ok(std::array::from_fn(|c| {
-            (sums[c] + counts[c] / 2) / counts[c].max(1)
-        }))
+        let [red, green, blue, other] = [
+            page.words[1],
+            page.words[1] >> 16,
+            page.words[2],
+            page.words[2] >> 16,
+        ]
+        .map(|level| (level & 0x1fff) as i32);
+        Ok([red, (green + other + 1) / 2, blue])
     }
 
     fn shading(&self) -> Result<Option<Shading>, String> {
@@ -517,14 +515,14 @@ impl ExrStillEngine {
             self.read_raw(0x3c, input),
             |cx, row, colors| {
                 for (column, (sample, rgb)) in samples.iter_mut().zip(colors).enumerate() {
-                    let mut rgb: [i32; 3] = std::array::from_fn(|c| rgb[c] - black[c]);
+                    let mut rgb: [i32; 3] = std::array::from_fn(|c| rgb[c] * 4 - black[c]);
                     if let Some(shading) = &shading {
                         let shade = shading.gains(from[0] + column, from[1] + row);
                         rgb = std::array::from_fn(|c| (rgb[c] * shade[c]) >> 11);
                     }
                     let terms = matrix[self.color(from[0] + column, from[1] + row)];
                     let sum: i32 = (0..3)
-                        .map(|c| terms[c] * ((rgb[c] * gains[c] + 128) >> 8))
+                        .map(|c| terms[c] * ((rgb[c] * gains[c] + 512) >> 10))
                         .sum();
                     *sample = ((sum + 512) >> 10).clamp(0, 4095) as u16;
                 }
