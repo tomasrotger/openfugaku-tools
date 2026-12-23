@@ -470,6 +470,42 @@ fn detail_filters_sharpen_an_edge_and_hold_back_its_bright_side() {
     assert_eq!(line(&both), [80, 79, 62, 191, 180, 179]);
 }
 
+/// At high ISO the X100 2.11 firmware moves the picture in the same buffer, in
+/// two tiles, up by the margin's rows.
+#[test]
+fn a_finished_picture_moves_out_of_its_margin_in_place() {
+    let (mut d, mut h) = (engine("color"), TestHost::new());
+    let (pitch, lines) = (32usize, 12usize);
+    let sample = |x: usize, y: usize| [(y * 16 + x / 2) as u8, x as u8];
+    for y in 0..lines {
+        for x in 0..pitch {
+            h.ram[0x4040 + (y * pitch + x) * 2..][..2].copy_from_slice(&sample(x, y));
+        }
+    }
+    for (first, last) in [(0u32, 16u32), (16, 24)] {
+        run(
+            &mut d,
+            &mut h,
+            &[
+                (0x38, 0x4040),
+                (0x40, 0x4000),
+                (0x30, 32),
+                (0x34, 32 << 16),
+                (0x1c, first << 16),
+                (0x20, last << 16 | 6),
+                (0x2c, 4 << 16 | 3),
+                (4, 32),
+            ],
+        );
+    }
+    for y in 0..6 {
+        for x in 0..24 {
+            let at = 0x4000 + (y * pitch + x) * 2;
+            assert_eq!(h.ram[at..at + 2], sample(x + 4, y + 3), "{x},{y}");
+        }
+    }
+}
+
 #[test]
 fn a_tile_past_its_line_refuses() {
     let (mut d, mut h) = (engine("raw"), TestHost::new());

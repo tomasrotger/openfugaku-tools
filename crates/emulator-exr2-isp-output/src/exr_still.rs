@@ -9,7 +9,8 @@
 //! +0x40/+0x34 bits 31:16 the output's. +0x1c is the tile's first output
 //! column and row, +0x20 the column and row after its last, and +0x2c the
 //! filter margin. Start bit 3 turns packed 12-bit RAW into 8-bit samples; bit
-//! 0 turns those into packed 4:2:2 pictures (Y0 Y1 Cb Cr).
+//! 0 turns those into packed 4:2:2 pictures (Y0 Y1 Cb Cr). Start bit 5 takes
+//! such a picture to its place, without its margin.
 //!
 //! Each engine reads the parameter page its driver loads before a job:
 //!
@@ -33,9 +34,10 @@
 //! luma bands, and the intermediate forms: finished colors stay on their Bayer
 //! sites, in 12 bits after `raw` and 8 after start bit 3. Missing colors are
 //! nearest-neighbor averages. The picture's luminance also gets the detail of
-//! [`Detail`]. Noise reduction is not modeled. Data moves when a
-//! job starts; completion and every other start belong to the declared register
-//! stand-in.
+//! [`Detail`]. Noise reduction is not modeled, neither in the first engine nor in
+//! start bit 5. The X100 2.11 firmware adds that pass at ISO 800, 3200 and 6400,
+//! not at 200. Data moves when a job starts; completion and every other start
+//! belong to the declared register stand-in.
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::exr::register_stub::{self, RegisterStub};
 use fujimod_emulator_devices::{Cx, Device};
@@ -667,6 +669,23 @@ impl ExrStillEngine {
         )
     }
 
+    /// Copy a tile of a picture from inside its margin.
+    fn place(&self, cx: &mut Cx<'_>) -> Result<(), String> {
+        let ([x, y, width, height], from) = self.tile()?;
+        let (input, output) = (self.pair(0x30).1, self.pair(0x34).0);
+        if (x | from[0] | width) & 1 != 0 || from[0] + width > input || x + width > output {
+            return Err("EXR picture copy splits a chroma pair or leaves its line".into());
+        }
+        let mut line = vec![0; width * 2];
+        for row in 0..height {
+            let at = ((from[1] + row) * input + from[0]) * 2;
+            cx.ram_read(self.address(0x38) + at as u64, &mut line)?;
+            let at = ((y + row) * output + x) * 2;
+            cx.ram_write(self.address(0x40) + at as u64, &line)?;
+        }
+        Ok(())
+    }
+
     /// The gain of the color differences for each luminance, 256 for one: five
     /// lines that meet at the four bytes of +0x560. Each word from +0x564 has its
     /// offset in the high half and its slope, over 256, in the low half. That the
@@ -764,6 +783,7 @@ impl Device for ExrStillEngine {
             (Engine::Raw, 1) => self.correct_raw(cx),
             (Engine::Color, 8) => self.tone(cx),
             (Engine::Color, 1) => self.picture(cx),
+            (Engine::Color, 32) => self.place(cx),
             _ => return,
         };
         match result {
