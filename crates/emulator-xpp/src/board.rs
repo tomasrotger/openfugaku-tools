@@ -923,16 +923,11 @@ impl Device for Timers {
         if !saved.children().is_empty() || !saved.blobs().is_empty() {
             return Err("Timer checkpoint has unexpected parts".into());
         }
-        let (model, scheduled): (timer::TickTimers, Option<u64>) = saved.decode(self.name())?;
-        self.model.check(&model)?;
-        // A queued event belongs to a channel whose pulse can still change the
-        // controller. A quiet channel may expire sooner without an event.
-        if let Some(at) = scheduled
-            && model.next_event_tick(0).is_none_or(|next| at < next)
-        {
-            return Err("Timer checkpoint event cache is earlier than its next expiry".into());
-        }
-        Ok(())
+        // The queued event has no fixed order with the next expiry: it stays
+        // queued when its channel is stopped or reloaded, and a quiet channel
+        // may expire sooner without one.
+        let (model, _): (timer::TickTimers, Option<u64>) = saved.decode(self.name())?;
+        self.model.check(&model)
     }
     fn restore_checkpoint(
         &mut self,
@@ -2761,6 +2756,67 @@ mod tests {
             quiet: [false; 16],
         };
         assert!(miswired.restore_checkpoint(&saved).is_err());
+    }
+
+    #[test]
+    fn a_timer_checkpoint_restores_whatever_the_order_of_its_queued_event_and_next_expiry() {
+        use fujimod_emulator_devices::test_host::{TestHost, write};
+        let base = 0xfff30000;
+        let timers = || Timers {
+            base,
+            model: timer::TickTimers::new(&[(0, 48), (1, 49)]).unwrap(),
+            scheduled: None,
+            quiet: [false; 16],
+        };
+        let start = |timers: &mut Timers, host: &mut TestHost, channel: u64, count: u32| {
+            write(timers, host, base + 0x100 + 0x10 * channel, count);
+            write(timers, host, base + 0x104 + 0x10 * channel, count);
+            let bit = 1u32 << channel;
+            write(timers, host, base, (!bit & 0xffff) << 16 | bit);
+        };
+        let restored = |saved: &Timers| {
+            let mut fresh = timers();
+            fresh
+                .restore_checkpoint(&saved.checkpoint().unwrap())
+                .unwrap();
+            assert_eq!(fresh.scheduled, saved.scheduled);
+            assert_eq!(
+                fresh.model.next_event_tick(0),
+                saved.model.next_event_tick(0)
+            );
+            fresh
+        };
+        let mut host = TestHost::new();
+        let mut running = timers();
+        start(&mut running, &mut host, 0, 40);
+        let queued = running.scheduled.unwrap();
+
+        // The guest stops the channel; its event stays queued.
+        host.now = 5;
+        write(&mut running, &mut host, base, 0xfffe_0000);
+        assert_eq!(running.scheduled, Some(queued));
+        assert_eq!(running.model.next_event_tick(5), None);
+        restored(&running);
+
+        // It starts the channel again with a later expiry.
+        start(&mut running, &mut host, 0, 400);
+        let expiry = running.model.next_event_tick(5).unwrap();
+        assert!(expiry > queued);
+        assert_eq!(running.scheduled, Some(queued));
+        let mut fresh = restored(&running);
+        // The stale event raises nothing and queues the real expiry.
+        host.now = queued;
+        fresh.event(&mut host.cx(), 0);
+        assert_eq!(fresh.scheduled, Some(expiry));
+
+        // A quiet channel expires before the event queued for another one.
+        let mut host = TestHost::new();
+        let mut quiet = timers();
+        start(&mut quiet, &mut host, 0, 400);
+        quiet.quiet[1] = true;
+        start(&mut quiet, &mut host, 1, 40);
+        assert!(quiet.model.next_event_tick(0) < quiet.scheduled);
+        restored(&quiet);
     }
 
     #[test]
