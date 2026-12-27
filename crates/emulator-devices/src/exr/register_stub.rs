@@ -8,6 +8,9 @@
 //! A write trigger raises an interrupt a declared delay after a write sets its bits. It may require bits in another
 //! retained word at the time of the write (a channel enable, say), and may latch bits into retained words when it
 //! fires (a completion status the handler then clears by writing), so a declared job start can complete.
+//!
+//! A periodic interrupt may hold only while a retained word has declared bits, as for an engine that repeats its job
+//! until it is stopped.
 use crate::bus::InterruptLine;
 use crate::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -84,6 +87,18 @@ pub struct PeriodicIrq {
     /// Offset of each interrupt within its period, so several events of one period arrive in order.
     #[serde(default)]
     pub phase_ticks: u64,
+    /// Raise it only while a retained word has these bits (an engine that repeats its job until it is stopped, say).
+    #[serde(default, rename = "while")]
+    pub condition: Option<Masked>,
+}
+
+/// A retained word at `offset` whose bits under `mask` equal `value`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Masked {
+    pub offset: u32,
+    pub mask: u32,
+    pub value: u32,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -133,6 +148,12 @@ impl RegisterStub {
             .any(|i| i.period_ticks == 0 || i.phase_ticks >= i.period_ticks)
         {
             return Err("register stub periodic interrupts need a period above their phase".into());
+        }
+        if options.irqs.iter().any(|i| {
+            i.condition
+                .is_some_and(|c| !inside(c.offset) || c.mask == 0 || c.value & !c.mask != 0)
+        }) {
+            return Err("register stub interrupt conditions need masked bits in the window".into());
         }
         let next_irq = vec![None; options.irqs.len()];
         Ok(Self {
@@ -266,6 +287,14 @@ impl Device for RegisterStub {
             if now < due {
                 continue;
             }
+            self.state.next_irq[i] =
+                Some(due + ((now - due) / irq.period_ticks + 1) * irq.period_ticks);
+            let holds = irq.condition.is_none_or(|c| {
+                self.state.words.get(&c.offset).copied().unwrap_or(0) & c.mask == c.value
+            });
+            if !holds {
+                continue;
+            }
             let result = match irq.line {
                 InterruptLine::Core { core, line } => cx.raise_irq(core, line),
                 InterruptLine::Shared(line) => {
@@ -278,8 +307,6 @@ impl Device for RegisterStub {
                 return;
             }
             self.state.irqs_raised += 1;
-            self.state.next_irq[i] =
-                Some(due + ((now - due) / irq.period_ticks + 1) * irq.period_ticks);
         }
     }
 
@@ -357,10 +384,66 @@ mod tests {
                 line: InterruptLine::Core { core: 0, line: 35 },
                 period_ticks: 10,
                 phase_ticks: 10,
+                condition: None,
             }],
             triggers: vec![],
         };
         assert!(RegisterStub::new(half).is_err());
+    }
+
+    fn repeating(condition: Masked) -> Result<RegisterStub, String> {
+        RegisterStub::new(Options {
+            base: 0x1000,
+            size: 0x100,
+            rules: vec![],
+            irqs: vec![PeriodicIrq {
+                line: InterruptLine::Core { core: 0, line: 38 },
+                period_ticks: 10,
+                phase_ticks: 4,
+                condition: Some(condition),
+            }],
+            triggers: vec![],
+        })
+    }
+
+    #[test]
+    fn a_periodic_interrupt_with_a_condition_stops_and_returns_with_its_bits() {
+        use crate::test_host::{TestHost, advance, write};
+        let mut s = repeating(Masked {
+            offset: 0,
+            mask: 0x110001,
+            value: 0x10001,
+        })
+        .unwrap();
+        let mut h = TestHost::new();
+        advance(&mut s, &mut h, 1);
+        assert_eq!(s.next_deadline(1), Some(14));
+        advance(&mut s, &mut h, 14);
+        assert!(h.irqs.is_empty());
+        write(&mut s, &mut h, 0x1000, 0x11001);
+        advance(&mut s, &mut h, 24);
+        assert_eq!(h.irqs, vec![(0, 38)]);
+        // Another bit under the mask ends it, and the next period begins where it would have.
+        write(&mut s, &mut h, 0x1000, 0x111001);
+        advance(&mut s, &mut h, 34);
+        assert_eq!(h.irqs.len(), 1);
+        write(&mut s, &mut h, 0x1000, 0x10001);
+        advance(&mut s, &mut h, 44);
+        assert_eq!(h.irqs.len(), 2);
+    }
+
+    #[test]
+    fn interrupt_conditions_that_cannot_hold_refuse() {
+        for (offset, mask, value) in [(0x100, 1, 1), (2, 1, 1), (0, 0, 0), (0, 1, 2)] {
+            assert!(
+                repeating(Masked {
+                    offset,
+                    mask,
+                    value
+                })
+                .is_err()
+            );
+        }
     }
 
     fn completing(channel: u32) -> WriteTrigger {
